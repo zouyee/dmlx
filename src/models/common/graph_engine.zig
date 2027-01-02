@@ -501,6 +501,11 @@ pub const DmlxGraphEngine = struct {
         return residency_mod.recommendSpecDraftCap(se.exec.cache.slots.len, se.num_layers * se.num_experts, base_max);
     }
 
+    pub fn streamingCoverage(self: *const DmlxGraphEngine) ?struct { slots: usize, total: usize } {
+        const se = self.stream_eng orelse return null;
+        return .{ .slots = se.exec.cache.slots.len, .total = se.num_layers * se.num_experts };
+    }
+
     pub fn initFromStore(
         allocator: std.mem.Allocator,
         rt: *MetalRuntime,

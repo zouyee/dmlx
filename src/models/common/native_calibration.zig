@@ -78,6 +78,13 @@ pub const NativeCalibration = struct {
     }
 
     pub fn init(allocator: std.mem.Allocator, model_id: []const u8) NativeCalibration {
+        return initWithProfile(allocator, model_id, "");
+    }
+
+    /// Initializes calibration isolated by an optional runtime `profile_tag`
+    /// (e.g. `"stream_c80"` for StreamingMoE coverage buckets) so streaming and
+    /// resident cost curves never cross-pollute each other on disk.
+    pub fn initWithProfile(allocator: std.mem.Allocator, model_id: []const u8, profile_tag: []const u8) NativeCalibration {
         var self = NativeCalibration{
             .allocator = allocator,
             .enabled = std.c.getenv("DMLX_NO_ADAPTIVE_DRAFT") == null,
@@ -86,12 +93,21 @@ pub const NativeCalibration = struct {
         };
         self.hw_sig_len = detectHardwareSignature(&self.hw_sig);
         if (self.persist_enabled) {
-            self.cache_path = buildDefaultCachePath(allocator, self.hw_sig[0..self.hw_sig_len], model_id);
+            self.cache_path = buildDefaultCachePath(allocator, self.hw_sig[0..self.hw_sig_len], model_id, profile_tag);
             if (self.cache_path) |p| {
                 self.loadFromFile(p);
             }
         }
         return self;
+    }
+
+    /// Formats a 10%-quantized streaming cache coverage tag (e.g. `"stream_c50"`,
+    /// `"stream_c80"`) so tight and roomy StreamingMoE budgets maintain separate
+    /// verify cost models without polluting resident calibration.
+    pub fn formatStreamingProfileTag(buf: *[24]u8, n_slots: usize, total_experts: usize) []const u8 {
+        const cov_pct: usize = if (total_experts > 0) @min((n_slots * 100) / total_experts, 100) else 0;
+        const bucket: usize = (cov_pct / 10) * 10;
+        return std.fmt.bufPrint(buf, "stream_c{d}", .{bucket}) catch "stream";
     }
 
     pub fn initAtPath(allocator: std.mem.Allocator, cache_path: []const u8) NativeCalibration {
@@ -319,7 +335,17 @@ pub const NativeCalibration = struct {
                 scored_any = true;
             }
         }
-        return if (scored_any) best_n else def;
+        const chosen = if (scored_any) best_n else def;
+        // Periodically re-probe an adjacent depth so transient cold-start latency
+        // spikes (e.g. streaming cache warmup) cannot trap depth selection forever.
+        if (self.probe_counter % 48 == 0) {
+            const try_up = ((self.probe_counter / 48) % 2 == 0);
+            if (try_up and chosen < hi) return chosen + 1;
+            if (!try_up and chosen > lo) return chosen - 1;
+            if (chosen < hi) return chosen + 1;
+            if (chosen > lo) return chosen - 1;
+        }
+        return chosen;
     }
 
     /// Detects the hardware M-knee (total rows `L = B * (n + 1)` where per-row verify latency
@@ -634,7 +660,7 @@ fn isEphemeralTestModelPath(model_id: []const u8) bool {
         std.mem.startsWith(u8, model_id, "/var/folders/");
 }
 
-fn buildDefaultCachePath(allocator: std.mem.Allocator, hw_sig: []const u8, model_id: []const u8) ?[]u8 {
+fn buildDefaultCachePath(allocator: std.mem.Allocator, hw_sig: []const u8, model_id: []const u8, profile_tag: []const u8) ?[]u8 {
     if (isEphemeralTestModelPath(model_id)) return null;
     var base_buf: [256]u8 = undefined;
     const base_dir: []const u8 = blk: {
@@ -663,6 +689,22 @@ fn buildDefaultCachePath(allocator: std.mem.Allocator, hw_sig: []const u8, model
         }
     }
     if (mlen == 0) return null;
+    if (profile_tag.len > 0) {
+        var pkey: [32]u8 = undefined;
+        var plen: usize = 0;
+        for (profile_tag) |ch| {
+            if (plen >= pkey.len) break;
+            if (std.ascii.isAlphanumeric(ch) or ch == '-' or ch == '_') {
+                pkey[plen] = std.ascii.toLower(ch);
+                plen += 1;
+            }
+        }
+        if (plen > 0) {
+            return std.fmt.allocPrint(allocator, "{s}/dmlx/calibration/{s}__{s}__{s}.json", .{
+                base_dir, hw_sig, mkey[0..mlen], pkey[0..plen],
+            }) catch null;
+        }
+    }
     return std.fmt.allocPrint(allocator, "{s}/dmlx/calibration/{s}__{s}.json", .{
         base_dir, hw_sig, mkey[0..mlen],
     }) catch null;
@@ -831,6 +873,16 @@ test "NativeCalibration.observeWithDepth avoids synthetic rejections beyond tree
     try std.testing.expect(cal.prior_p[4] > 0.90);
     try std.testing.expectEqual(p5_before, cal.prior_p[5]);
 
-    try std.testing.expect(buildDefaultCachePath(allocator, "apple_m4_pro_48gb", "/tmp/dmlx_gemma4_native_toy_test") == null);
-    try std.testing.expect(buildDefaultCachePath(allocator, "apple_m4_pro_48gb", "/private/tmp/dmlx_toy") == null);
+    try std.testing.expect(buildDefaultCachePath(allocator, "apple_m4_pro_48gb", "/tmp/dmlx_gemma4_native_toy_test", "") == null);
+    try std.testing.expect(buildDefaultCachePath(allocator, "apple_m4_pro_48gb", "/private/tmp/dmlx_toy", "") == null);
+
+    var pbuf: [24]u8 = undefined;
+    try std.testing.expectEqualStrings("stream_c50", NativeCalibration.formatStreamingProfileTag(&pbuf, 1741, 3072));
+    try std.testing.expectEqualStrings("stream_c80", NativeCalibration.formatStreamingProfileTag(&pbuf, 2566, 3072));
+    const p_res = buildDefaultCachePath(allocator, "apple_m4_pro_48gb", "/models/Inkling-2-Mini-4bit", "") orelse return error.TestUnexpectedResult;
+    defer allocator.free(p_res);
+    const p_str = buildDefaultCachePath(allocator, "apple_m4_pro_48gb", "/models/Inkling-2-Mini-4bit", "stream_c80") orelse return error.TestUnexpectedResult;
+    defer allocator.free(p_str);
+    try std.testing.expect(!std.mem.eql(u8, p_res, p_str));
+    try std.testing.expect(std.mem.endsWith(u8, p_str, "apple_m4_pro_48gb__inkling-2-mini-4bit__stream_c80.json"));
 }

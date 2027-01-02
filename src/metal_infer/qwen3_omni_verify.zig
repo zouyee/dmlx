@@ -302,6 +302,7 @@ const ThinkerImpl = struct {
     b_top_w: ?*anyopaque = null,
     b_moe_mid: ?*anyopaque = null,
     b_moe_pair_out: ?*anyopaque = null,
+    b_la_logits: ?*anyopaque = null,
     b_logits: ?*anyopaque = null,
     stream_eng: ?stream_eng_mod.StreamingMoeEngine = null,
     b_batch_toks: ?*anyopaque = null,
@@ -605,6 +606,7 @@ pub export fn qwen3_omni_native_create(desc_opt: ?*const Qwen3OmniModelDesc) cal
     eng.b_moe_mid = vc.allocPrivate(dev, OMNI_MAX_BATCH * 8 * 768 * 2, &res);
     if (is_streaming_moe) {
         eng.b_moe_pair_out = vc.allocPrivate(dev, OMNI_MAX_BATCH * 8 * 2048 * 2, &res);
+        eng.b_la_logits = vc.allocPrivate(dev, OMNI_MAX_BATCH * 128 * 2, &res);
     }
     // b_logits allocates lazily via vc.ensureLazyBuf when raw logits or fallback argmax runs.
     eng.b_batch_toks = vc.allocShared(dev, OMNI_MAX_BATCH * @sizeOf(u32), &res);
@@ -988,7 +990,8 @@ fn encodeThinkerMoeStreaming(
 ) c_int {
     const se = &eng.stream_eng.?;
     const ce = vc.CmdEncoder.init(enc_p.*.?, ec);
-    const la_pol = if (use_mma and eng.pf_la_logits != null and eng.p_la_router_topk8_counts != null)
+    const la_logits = if (use_mma) eng.pf_la_logits else eng.b_la_logits;
+    const la_pol = if (la_logits != null and eng.p_la_router_topk8_counts != null and (use_mma or B <= OMNI_MAX_BATCH))
         se.lookaheadPolicy(li, B, is_multi_prefill)
     else
         stream_eng_mod.StreamingMoeEngine.LookaheadPolicy{};
@@ -1004,8 +1007,8 @@ fn encodeThinkerMoeStreaming(
     if (la_pol.enabled) {
         const next_ml = &eng.layers[li + 1];
         const b_tiles: u32 = (B + 7) / 8;
-        ce.runTg(eng.p_q4_gemv_batch, .{ bnorm, &next_ml.router, eng.pf_la_logits, [4]u32{ 2048, 128, 0, B } }, .{ 16, b_tiles, 1 }, .{ 128, 1, 1 });
-        ce.runTg(eng.p_la_router_topk8_counts, .{ eng.pf_la_logits, se.b_la_counts, B }, .{ 1, 1, 1 }, .{ 256, 1, 1 });
+        ce.runTg(eng.p_q4_gemv_batch, .{ bnorm, &next_ml.router, la_logits, [4]u32{ 2048, 128, 0, B } }, .{ 16, b_tiles, 1 }, .{ 128, 1, 1 });
+        ce.runTg(eng.p_la_router_topk8_counts, .{ la_logits, se.b_la_counts, B }, .{ 1, 1, 1 }, .{ 256, 1, 1 });
     }
 
     mtl.dmlx_mtl_enc_end(enc_p.*);

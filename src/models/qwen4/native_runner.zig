@@ -527,7 +527,12 @@ pub const Qwen4NativeRunner = struct {
         self.pending_prefix_first_tok = 0;
         self.pending_prefix_has_hidden = false;
         self.pending_prefix_last_hidden = .{0} ** 2048;
-        self.spec = native_spec.NativeSpecPlanner.initWithCalibration(allocator, 7, model_path);
+        var cal_profile_buf: [24]u8 = undefined;
+        const cal_profile = if (self.streaming_moe) |st|
+            native_spec.NativeCalibration.formatStreamingProfileTag(&cal_profile_buf, st.cache.slots.len, self.weights.layers.len * 256)
+        else
+            "";
+        self.spec = native_spec.NativeSpecPlanner.initWithCalibrationProfile(allocator, 7, model_path, cal_profile);
         self.kv_quant_bits = runtime_config.defaultKvQuantBits();
         self.ane_qkvz = null;
         self.ane_out = null;

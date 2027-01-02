@@ -336,6 +336,18 @@ pub fn createStreamingExecutorFromPackedDir(
     n_slots: usize,
     explicit_cache_budget: bool,
 ) !*StreamingMoeExecutor {
+    return createStreamingExecutorFromPackedDirEx(allocator, packed_dir, num_layers, num_layers, expert_stride, n_slots, explicit_cache_budget);
+}
+
+pub fn createStreamingExecutorFromPackedDirEx(
+    allocator: std.mem.Allocator,
+    packed_dir: []const u8,
+    num_layers: usize,
+    visits_per_pass: usize,
+    expert_stride: usize,
+    n_slots: usize,
+    explicit_cache_budget: bool,
+) !*StreamingMoeExecutor {
     const layer_paths = try allocator.alloc([]u8, num_layers);
     defer allocator.free(layer_paths);
     var built: usize = 0;
@@ -358,9 +370,9 @@ pub fn createStreamingExecutorFromPackedDir(
         .expert_size = expert_stride,
         .n_io_threads = 8,
         .layers = specs,
-        // Scale half-life by layer count (16 full forward passes) so cyclic multi-layer
-        // sweeps retain recurring working-set experts above 1-shot false-positive prefetches.
-        .half_life_steps = @as(f64, @floatFromInt(@max(num_layers, 1))) * 16.0,
+        // Scale half-life by logical visits per pass (16 full forward passes) so both
+        // sequential and looped-core MoE sweeps retain recurring working sets.
+        .half_life_steps = @as(f64, @floatFromInt(@max(visits_per_pass, 1))) * 16.0,
         .floor_slots = @min(n_slots, @max(@as(usize, 64), n_slots / 2)),
         .explicit_cache_budget = explicit_cache_budget,
     });
@@ -537,6 +549,8 @@ pub const Ink2StreamingConfig = struct {
     packed_dir: []u8,
     nvfp4_slots: usize,
     mxfp8_slots: usize,
+    nvfp4_visits_per_pass: usize,
+    mxfp8_visits_per_pass: usize,
     lookahead: bool,
     explicit_cache_budget: bool,
     tier_map: Ink2TierMap,
@@ -607,6 +621,8 @@ pub fn resolveInk2StreamingConfig(
         .packed_dir = packed_dir,
         .nvfp4_slots = split.nvfp4_slots,
         .mxfp8_slots = split.mxfp8_slots,
+        .nvfp4_visits_per_pass = @max(nv_visits, tier_map.n_nvfp4),
+        .mxfp8_visits_per_pass = @max(mx_visits, tier_map.n_mxfp8),
         .lookahead = runtime_config.streamingMoeLookahead(),
         .explicit_cache_budget = explicit_mb > 0,
         .tier_map = tier_map,
@@ -614,8 +630,9 @@ pub fn resolveInk2StreamingConfig(
 }
 
 /// Allocate cache slots across Inkling-2's NVFP4 and MXFP8 tiers weighted by
-/// `tier_bytes * sqrt(avg_visits_per_layer)` (minimizing expected SSD bytes read
-/// per looped forward pass while preventing `u64` overflow on multi-GiB budgets).
+/// `tier_bytes * sqrt(avg_visits_per_layer)` so looped NVFP4 core layers keep
+/// high hit rates on tight budgets; once NVFP4 exceeds its 86% Zipf knee, surplus
+/// budget flows to MXFP8 postlude layers first before saturating NVFP4 to 100%.
 pub fn splitInk2TierSlots(
     budget_bytes: u64,
     n_nvfp4: usize,
@@ -640,17 +657,20 @@ pub fn splitInk2TierSlots(
         const mx_budget: u64 = budget_bytes - @min(nv_budget, budget_bytes);
         const nv_min = @min(nvfp4_total_exp, 64);
         const mx_min = @min(mxfp8_total_exp, 64);
-        nvfp4_slots = std.math.clamp(@as(usize, @intCast(nv_budget / Ink2Nvfp4ExpertLayout.stride_bytes)), nv_min, nvfp4_total_exp);
+        const nv_knee = @max(nv_min, (nvfp4_total_exp * 86) / 100);
+        nvfp4_slots = std.math.clamp(@as(usize, @intCast(nv_budget / Ink2Nvfp4ExpertLayout.stride_bytes)), nv_min, nv_knee);
         mxfp8_slots = std.math.clamp(@as(usize, @intCast(mx_budget / Ink2Mxfp8ExpertLayout.stride_bytes)), mx_min, mxfp8_total_exp);
-        const used_bytes: u64 = @as(u64, nvfp4_slots) * Ink2Nvfp4ExpertLayout.stride_bytes +
+        var used_bytes: u64 = @as(u64, nvfp4_slots) * Ink2Nvfp4ExpertLayout.stride_bytes +
             @as(u64, mxfp8_slots) * Ink2Mxfp8ExpertLayout.stride_bytes;
-        if (used_bytes < budget_bytes) {
+        if (used_bytes < budget_bytes and mxfp8_slots < mxfp8_total_exp) {
             const rem = budget_bytes - used_bytes;
-            if (nvfp4_slots < nvfp4_total_exp) {
-                nvfp4_slots = @min(nvfp4_total_exp, nvfp4_slots + @as(usize, @intCast(rem / Ink2Nvfp4ExpertLayout.stride_bytes)));
-            } else if (mxfp8_slots < mxfp8_total_exp) {
-                mxfp8_slots = @min(mxfp8_total_exp, mxfp8_slots + @as(usize, @intCast(rem / Ink2Mxfp8ExpertLayout.stride_bytes)));
-            }
+            mxfp8_slots = @min(mxfp8_total_exp, mxfp8_slots + @as(usize, @intCast(rem / Ink2Mxfp8ExpertLayout.stride_bytes)));
+            used_bytes = @as(u64, nvfp4_slots) * Ink2Nvfp4ExpertLayout.stride_bytes +
+                @as(u64, mxfp8_slots) * Ink2Mxfp8ExpertLayout.stride_bytes;
+        }
+        if (used_bytes < budget_bytes and nvfp4_slots < nvfp4_total_exp) {
+            const rem = budget_bytes - used_bytes;
+            nvfp4_slots = @min(nvfp4_total_exp, nvfp4_slots + @as(usize, @intCast(rem / Ink2Nvfp4ExpertLayout.stride_bytes)));
         }
     } else if (n_nvfp4 > 0) {
         nvfp4_slots = std.math.clamp(@as(usize, @intCast(budget_bytes / Ink2Nvfp4ExpertLayout.stride_bytes)), @min(nvfp4_total_exp, 64), nvfp4_total_exp);
@@ -787,10 +807,11 @@ pub fn initInk2StreamingExecutors(
         const sub = try std.fs.path.join(allocator, &.{ cfg.packed_dir, "nvfp4" });
         defer allocator.free(sub);
         try ensureInk2TierPackedDir(allocator, idx, pool, cfg.tier_map.nvfp4_phys[0..cfg.tier_map.n_nvfp4], n_experts, false, sub);
-        out.nvfp4 = try createStreamingExecutorFromPackedDir(
+        out.nvfp4 = try createStreamingExecutorFromPackedDirEx(
             allocator,
             sub,
             cfg.tier_map.n_nvfp4,
+            cfg.nvfp4_visits_per_pass,
             Ink2Nvfp4ExpertLayout.stride_bytes,
             cfg.nvfp4_slots,
             cfg.explicit_cache_budget,
@@ -800,10 +821,11 @@ pub fn initInk2StreamingExecutors(
         const sub = try std.fs.path.join(allocator, &.{ cfg.packed_dir, "mxfp8" });
         defer allocator.free(sub);
         try ensureInk2TierPackedDir(allocator, idx, pool, cfg.tier_map.mxfp8_phys[0..cfg.tier_map.n_mxfp8], n_experts, true, sub);
-        out.mxfp8 = try createStreamingExecutorFromPackedDir(
+        out.mxfp8 = try createStreamingExecutorFromPackedDirEx(
             allocator,
             sub,
             cfg.tier_map.n_mxfp8,
+            cfg.mxfp8_visits_per_pass,
             Ink2Mxfp8ExpertLayout.stride_bytes,
             cfg.mxfp8_slots,
             cfg.explicit_cache_budget,
@@ -1989,15 +2011,15 @@ test "Inkling-2 two-tier layouts and budget splitting avoid overflow and weight 
     try std.testing.expectEqual(@as(usize, 0), Ink2Mxfp8ExpertLayout.dn_w_off % 16);
 
     const b8 = splitInk2TierSlots(8 * 1024 * 1024 * 1024, 20, 4, 44, 4, 128);
-    try std.testing.expect(b8.nvfp4_slots >= 1450 and b8.nvfp4_slots <= 1600);
-    try std.testing.expect(b8.mxfp8_slots >= 180 and b8.mxfp8_slots <= 240);
+    try std.testing.expect(b8.nvfp4_slots >= 1480 and b8.nvfp4_slots <= 1560);
+    try std.testing.expect(b8.mxfp8_slots >= 190 and b8.mxfp8_slots <= 220);
     const bytes8: u64 = @as(u64, b8.nvfp4_slots) * Ink2Nvfp4ExpertLayout.stride_bytes +
         @as(u64, b8.mxfp8_slots) * Ink2Mxfp8ExpertLayout.stride_bytes;
     try std.testing.expect(bytes8 <= 8 * 1024 * 1024 * 1024);
 
     const b12 = splitInk2TierSlots(12 * 1024 * 1024 * 1024, 20, 4, 44, 4, 128);
-    try std.testing.expect(b12.nvfp4_slots >= 2200 and b12.nvfp4_slots <= 2400);
-    try std.testing.expect(b12.mxfp8_slots >= 280 and b12.mxfp8_slots <= 350);
+    try std.testing.expect(b12.nvfp4_slots >= 2180 and b12.nvfp4_slots <= 2220);
+    try std.testing.expect(b12.mxfp8_slots >= 350 and b12.mxfp8_slots <= 390);
 
     // Full-fit budget saturates both tiers without exceeding expert totals.
     const b24 = splitInk2TierSlots(24 * 1024 * 1024 * 1024, 20, 4, 44, 4, 128);

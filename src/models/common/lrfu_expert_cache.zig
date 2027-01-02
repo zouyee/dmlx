@@ -259,6 +259,19 @@ pub const LrfuExpertCache = struct {
 
         // Pass 1: lock in all resident hits first so they can never be chosen as
         // eviction victims for missing experts in the same layer.
+        const is_prefill_burst = (weights != null and expert_ids.len > 16);
+        var sum_w: u64 = 0;
+        if (is_prefill_burst) {
+            const ws = weights.?;
+            for (0..expert_ids.len) |i| sum_w += if (i < ws.len) @max(ws[i], 1) else 1;
+        }
+        // Only true prefills (S*top_k >= 128, i.e. S >= 16) use relative-frequency
+        // probation; speculative tree verify (S <= 8, sum_w <= 64) retains decode scoring.
+        const is_wide_prefill = (is_prefill_burst and sum_w >= 128);
+        const burst_mean_w: f64 = if (is_wide_prefill)
+            @as(f64, @floatFromInt(sum_w)) / @as(f64, @floatFromInt(expert_ids.len))
+        else
+            1.0;
         var is_hit: [MAX_ACTIVE_EXPERTS]bool = [_]bool{false} ** MAX_ACTIVE_EXPERTS;
         for (expert_ids, 0..) |eid, i| {
             const key = ExpertKey{ .layer_idx = @intCast(layer_idx), .expert_id = eid };
@@ -271,7 +284,13 @@ pub const LrfuExpertCache = struct {
                         slot.pinned = true;
                     }
                     const tok_cnt: u32 = if (weights) |ws| (if (i < ws.len) @max(ws[i], 1) else 1) else 1;
-                    const hit_gain: f64 = if (tok_cnt <= 1) 1.0 else 1.0 + @log2(@as(f64, @floatFromInt(tok_cnt)));
+                    const hit_gain: f64 = if (is_wide_prefill) blk_hg: {
+                        const rel = @as(f64, @floatFromInt(tok_cnt)) / @max(burst_mean_w, 1.0);
+                        break :blk_hg if (rel <= 1.0) 0.25 else @min(1.5, 0.25 + 0.5 * @log2(rel));
+                    } else if (tok_cnt <= 1)
+                        1.0
+                    else
+                        1.0 + @log2(@as(f64, @floatFromInt(tok_cnt)));
                     slot.score = decayedScoreLn(slot.score, step - slot.last_step, self.ln_decay) + hit_gain;
                     slot.last_step = step;
                     slot.rank_key = computeRankKey(slot.score, step, self.ln_decay);
@@ -286,7 +305,6 @@ pub const LrfuExpertCache = struct {
         }
 
         // Pass 2: assign/evict unpinned victim slots for missing experts.
-        const is_prefill_burst = (weights != null and expert_ids.len > 16);
         for (expert_ids, 0..) |eid, i| {
             if (is_hit[i]) continue;
             const new_key = ExpertKey{ .layer_idx = @intCast(layer_idx), .expert_id = eid };
@@ -323,7 +341,10 @@ pub const LrfuExpertCache = struct {
                 return err;
             };
             const tok_cnt: u32 = if (weights) |ws| (if (i < ws.len) @max(ws[i], 1) else 1) else 1;
-            const init_score: f64 = if (is_prefill_burst and tok_cnt <= 1)
+            const init_score: f64 = if (is_wide_prefill) blk_is: {
+                const rel = @as(f64, @floatFromInt(tok_cnt)) / @max(burst_mean_w, 1.0);
+                break :blk_is if (rel <= 1.0) 0.25 else @min(1.25, 0.25 + 0.5 * @log2(rel));
+            } else if (is_prefill_burst and tok_cnt <= 1)
                 0.5
             else if (tok_cnt <= 1)
                 1.0

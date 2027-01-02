@@ -20,6 +20,7 @@
 
 const std = @import("std");
 const memory_mod = @import("../memory.zig");
+const runtime_config = @import("../runtime_config.zig");
 const streaming_mod = @import("../models/common/streaming_moe.zig");
 const rt_mod = @import("metal_runtime.zig");
 const shim = @import("metal_shim.zig");
@@ -55,6 +56,32 @@ pub const StreamingMoeEngine = struct {
     spec_ema_tree: f32 = 8.0,
     spec_cooldown_dec1: u8 = 0,
     spec_cooldown_tree: u8 = 0,
+    spec_min_run_dec1: f32 = 2.2,
+    spec_min_run_tree: f32 = 4.5,
+    spec_cooldown_dec1_steps: u8 = 4,
+    spec_cooldown_tree_steps: u8 = 8,
+    spec_max_misses_dec1: usize = 16,
+    spec_max_misses_tree: usize = 6,
+    prof_enabled: bool = false,
+    prof: ProfCounters = .{},
+
+    pub const ProfCounters = struct {
+        spec_sessions_started: u64 = 0,
+        spec_sessions_cooldown: u64 = 0,
+        spec_sessions_cold: u64 = 0,
+        spec_segments: u64 = 0,
+        spec_all_hit: u64 = 0,
+        spec_aborts: u64 = 0,
+        spec_hit_layers: u64 = 0,
+        spec_cb_ms: f64 = 0.0,
+        wave_layers: u64 = 0,
+        wave_overlap_cnt: u64 = 0,
+        wave_wait_ms: f64 = 0.0,
+        wave_gpu_ms: f64 = 0.0,
+        wave_pipelined: u64 = 0,
+        la_dispatched: u64 = 0,
+        la_experts_enqueued: u64 = 0,
+    };
 
     pub const LookaheadPolicy = struct {
         enabled: bool = false,
@@ -104,6 +131,7 @@ pub const StreamingMoeEngine = struct {
             .num_experts = num_experts,
             .slot_stride = slot_stride,
             .lookahead_enabled = lookahead_enabled,
+            .prof_enabled = runtime_config.streamingMoeProf(),
         };
         errdefer self.deinit();
 
@@ -132,6 +160,44 @@ pub const StreamingMoeEngine = struct {
     }
 
     pub fn deinit(self: *StreamingMoeEngine) void {
+        if (self.prof_enabled) {
+            const ls = self.exec.lookaheadStats();
+            const cs = self.exec.cache.stats();
+            const total_acc = ls.cache_hits + ls.cache_misses;
+            const hit_pct: f64 = if (total_acc > 0) 100.0 * @as(f64, @floatFromInt(ls.cache_hits)) / @as(f64, @floatFromInt(total_acc)) else 0.0;
+            const ssd_gb = @as(f64, @floatFromInt(ls.bytes_read_ssd)) / (1024.0 * 1024.0 * 1024.0);
+            const avg_run: f64 = if (self.prof.spec_segments > 0) @as(f64, @floatFromInt(self.prof.spec_hit_layers)) / @as(f64, @floatFromInt(self.prof.spec_segments)) else 0.0;
+            std.log.info(
+                "[stream_prof] L={d} slots={d}/{d} hit={d:.1}% ({d}/{d}) evict={d} ssd={d:.2}GiB | spec(start={d} cd={d} cold={d} seg={d} allhit={d} abort={d} avg_run={d:.1} cb={d:.1}ms) | wave(L={d} ovl={d} pipe={d} wait={d:.1}ms gpu={d:.1}ms) | la(batch={d} enq={d} recall={d:.1}% prec={d:.1}%)",
+                .{
+                    self.num_layers,
+                    cs.n_slots,
+                    self.num_layers * self.num_experts,
+                    hit_pct,
+                    ls.cache_hits,
+                    total_acc,
+                    cs.evictions,
+                    ssd_gb,
+                    self.prof.spec_sessions_started,
+                    self.prof.spec_sessions_cooldown,
+                    self.prof.spec_sessions_cold,
+                    self.prof.spec_segments,
+                    self.prof.spec_all_hit,
+                    self.prof.spec_aborts,
+                    avg_run,
+                    self.prof.spec_cb_ms,
+                    self.prof.wave_layers,
+                    self.prof.wave_overlap_cnt,
+                    self.prof.wave_pipelined,
+                    self.prof.wave_wait_ms,
+                    self.prof.wave_gpu_ms,
+                    self.prof.la_dispatched,
+                    self.prof.la_experts_enqueued,
+                    ls.recallRate() * 100.0,
+                    ls.precisionRate() * 100.0,
+                },
+            );
+        }
         self.exec.cache.detachResidentMap();
         vc.releasePrefixedFields(self, "b_");
         self.slab.deinit();
@@ -186,7 +252,7 @@ pub const StreamingMoeEngine = struct {
         }
     }
 
-    /// Compute lookahead enablement and prefetch cap for `layer_idx` based on
+    /// Compute lookahead enablement and prefetch cap for `layer_idx + 1` based on
     /// prefill vs decode mode, free-slot headroom, and cache-to-model coverage ratio.
     pub fn lookaheadPolicy(
         self: *const StreamingMoeEngine,
@@ -194,16 +260,26 @@ pub const StreamingMoeEngine = struct {
         S_mlp: u32,
         is_multi_prefill: bool,
     ) LookaheadPolicy {
-        if (!self.lookahead_enabled or layer_idx + 1 >= self.num_layers) return .{};
-        const free_len = self.exec.cache.free_len;
-        const total_model_experts = self.num_layers * self.num_experts;
-        const roomy_cache = (self.exec.cache.slots.len * 10 >= total_model_experts * 6);
-        const warm_high_conf = (!is_multi_prefill and free_len == 0 and roomy_cache and S_mlp >= 4);
-        if (!is_multi_prefill and free_len == 0 and !warm_high_conf) return .{};
+        if (layer_idx + 1 >= self.num_layers) return .{};
+        return self.lookaheadPolicyForTarget(layer_idx + 1, S_mlp, is_multi_prefill);
+    }
 
-        const pf_cap: usize = if (warm_high_conf)
-            8
-        else if (!is_multi_prefill)
+    /// Compute lookahead enablement and prefetch cap targeting `target_li` on `self`
+    /// (supports both sequential `li + 1` and cross-tier/looped physical layer jumps).
+    /// Prefill (`is_multi_prefill`) and cold decode (`free_len > 0`) achieve ~88-94%
+    /// recall with high overlap; warm full-cache decode skips speculative lookahead
+    /// to avoid evicting the hot decode working set and stalling on prefetch reaping.
+    pub fn lookaheadPolicyForTarget(
+        self: *const StreamingMoeEngine,
+        target_li: usize,
+        S_mlp: u32,
+        is_multi_prefill: bool,
+    ) LookaheadPolicy {
+        if (!self.lookahead_enabled or target_li >= self.num_layers) return .{};
+        const free_len = self.exec.cache.free_len;
+        if (!is_multi_prefill and free_len == 0) return .{};
+
+        const pf_cap: usize = if (!is_multi_prefill)
             (if (S_mlp == 1) 8 else 24)
         else if (free_len > 0)
             48
@@ -213,7 +289,7 @@ pub const StreamingMoeEngine = struct {
             24;
         return .{
             .enabled = true,
-            .warm_high_conf = warm_high_conf,
+            .warm_high_conf = false,
             .pf_cap = pf_cap,
         };
     }
@@ -231,7 +307,7 @@ pub const StreamingMoeEngine = struct {
         var n = streaming_mod.rankCountsDescendingWeighted(counts, out_ids, out_weights);
         if (pol.warm_high_conf) {
             var keep: usize = 0;
-            while (keep < n and out_weights[keep] >= 2) : (keep += 1) {}
+            while (keep < n and out_weights[keep] >= 3) : (keep += 1) {}
             n = keep;
         }
         return n;
@@ -254,13 +330,25 @@ pub const StreamingMoeEngine = struct {
         const cd_ptr = if (is_single) &self.spec_cooldown_dec1 else &self.spec_cooldown_tree;
         if (cd_ptr.* > 0) {
             cd_ptr.* -= 1;
+            if (self.prof_enabled) self.prof.spec_sessions_cooldown += 1;
             return sess;
         }
         // Reap any leftover background prefetch so `resident_map` is frozen and up to date
         // before GPU kernels read it across all layers in the speculative CB.
         self.exec.reapPrefetchCancelQueued();
-        sess.active = (self.exec.cache.free_len == 0);
+        sess.active = self.isSpecWarm();
+        if (self.prof_enabled) {
+            if (sess.active) self.prof.spec_sessions_started += 1 else self.prof.spec_sessions_cold += 1;
+        }
         return sess;
+    }
+
+    /// True once the cache is either full or already sustaining a >=67% warm hit rate
+    /// (>=256 hits), allowing roomy caches (10-12 GiB) to engage zero-replay single-CB
+    /// execution immediately instead of waiting for every free slot to fill.
+    pub fn isSpecWarm(self: *const StreamingMoeEngine) bool {
+        const c = &self.exec.cache;
+        return (c.free_len == 0) or (c.hits >= 256 and c.hits >= c.misses * 2);
     }
 
     pub fn beginSpecEncode(self: *StreamingMoeEngine, enc: *anyopaque) void {
@@ -276,13 +364,15 @@ pub const StreamingMoeEngine = struct {
         }
     }
 
-    fn updateRunGate(self: *StreamingMoeEngine, sess: *const SpecSession) void {
+    pub fn updateRunGate(self: *StreamingMoeEngine, sess: *const SpecSession) void {
         if (sess.attempts == 0) return;
         const ema_ptr = if (sess.is_single_tok) &self.spec_ema_dec1 else &self.spec_ema_tree;
         const cd_ptr = if (sess.is_single_tok) &self.spec_cooldown_dec1 else &self.spec_cooldown_tree;
         const avg_run: f32 = @as(f32, @floatFromInt(sess.hit_layers)) / @as(f32, @floatFromInt(sess.attempts));
         ema_ptr.* = 0.70 * ema_ptr.* + 0.30 * avg_run;
-        if (ema_ptr.* < 4.5) cd_ptr.* = 8;
+        const min_run: f32 = if (sess.is_single_tok) self.spec_min_run_dec1 else self.spec_min_run_tree;
+        const cd_steps: u8 = if (sess.is_single_tok) self.spec_cooldown_dec1_steps else self.spec_cooldown_tree_steps;
+        if (ema_ptr.* < min_run) cd_ptr.* = cd_steps;
     }
 
     /// Finalize, commit, and wait a speculative single-CB segment. Optionally executes
@@ -308,9 +398,14 @@ pub const StreamingMoeEngine = struct {
             if (!before_commit.wait()) return error.PreCommitWaitFailed;
         }
 
+        const t_cb0 = if (self.prof_enabled) vc.nowMs() else 0.0;
         if (mtl.dmlx_mtl_cmdbuf_commit_and_wait(cb_p.*, tag) != 0) {
             shim.release(cb_p);
             return error.MetalCommitFailed;
+        }
+        if (self.prof_enabled) {
+            self.prof.spec_cb_ms += vc.nowMs() - t_cb0;
+            self.prof.spec_segments += 1;
         }
         shim.release(cb_p);
 
@@ -322,7 +417,12 @@ pub const StreamingMoeEngine = struct {
         sess.attempts += 1;
         const miss_raw = status[0];
         if (miss_raw == 0xFFFF_FFFF) {
-            sess.hit_layers += self.num_layers - sess.seg_start_li;
+            const hl = self.num_layers - sess.seg_start_li;
+            sess.hit_layers += hl;
+            if (self.prof_enabled) {
+                self.prof.spec_all_hit += 1;
+                self.prof.spec_hit_layers += hl;
+            }
             self.recordSpecHitsRange(sess.seg_start_li, self.num_layers);
             self.updateRunGate(sess);
             sess.committed = true;
@@ -330,7 +430,12 @@ pub const StreamingMoeEngine = struct {
         }
         if (miss_raw >= self.num_layers) return error.InvalidMissLayer;
         const miss_li: usize = miss_raw;
-        sess.hit_layers += miss_li - sess.seg_start_li;
+        const hl = miss_li - sess.seg_start_li;
+        sess.hit_layers += hl;
+        if (self.prof_enabled) {
+            self.prof.spec_aborts += 1;
+            self.prof.spec_hit_layers += hl;
+        }
         self.recordSpecHitsRange(sess.seg_start_li, miss_li);
         return .{ .miss = miss_li };
     }
@@ -338,10 +443,16 @@ pub const StreamingMoeEngine = struct {
     /// Update speculative session state after resolving a miss at `miss_li`; drops back
     /// to per-layer pipelining once consecutive/total misses exceed the amortization knee.
     pub fn advanceAfterSpecMiss(self: *StreamingMoeEngine, sess: *SpecSession, miss_li: usize) void {
-        sess.consec_misses = if (miss_li == sess.seg_start_li) sess.consec_misses + 1 else 0;
+        self.advanceAfterSpecMissTotal(sess, miss_li, self.num_layers);
+    }
+
+    pub fn advanceAfterSpecMissTotal(self: *StreamingMoeEngine, sess: *SpecSession, miss_step: usize, total_steps: usize) void {
+        sess.consec_misses = if (miss_step == sess.seg_start_li) sess.consec_misses + 1 else 0;
         sess.misses += 1;
-        sess.seg_start_li = miss_li + 1;
-        if (sess.seg_start_li >= self.num_layers or sess.consec_misses >= 2 or sess.misses >= 8) {
+        sess.seg_start_li = miss_step + 1;
+        const max_consec: usize = if (sess.is_single_tok and self.spec_max_misses_dec1 > 8) 3 else 2;
+        const max_misses: usize = if (sess.is_single_tok) self.spec_max_misses_dec1 else self.spec_max_misses_tree;
+        if (sess.seg_start_li >= total_steps or sess.consec_misses >= max_consec or sess.misses >= max_misses) {
             self.updateRunGate(sess);
             sess.active = false;
         }
@@ -372,12 +483,53 @@ pub const StreamingMoeEngine = struct {
         prev_handle: *?streaming_mod.ActiveLayerHandle,
         hooks: anytype,
     ) i32 {
+        return self.executeLayerWavesWithTarget(
+            li,
+            active_ids,
+            active_weights,
+            la_pol,
+            self,
+            li + 1,
+            la_ids,
+            la_weights,
+            is_multi_prefill,
+            can_pipeline_next,
+            cb_out,
+            enc_out,
+            ec_out,
+            prev_handle,
+            hooks,
+        );
+    }
+
+    /// Variant of `executeLayerWaves` allowing lookahead prefetch to target a different
+    /// tier engine and layer index (e.g. Inkling-2 looped core jumps and NVFP4 -> MXFP8
+    /// transitions).
+    pub fn executeLayerWavesWithTarget(
+        self: *StreamingMoeEngine,
+        li: usize,
+        active_ids: []const u32,
+        active_weights: []const u32,
+        la_pol: LookaheadPolicy,
+        la_target_se: ?*StreamingMoeEngine,
+        la_target_li: usize,
+        la_ids: []const u32,
+        la_weights: []const u32,
+        is_multi_prefill: bool,
+        can_pipeline_next: bool,
+        cb_out: *?*anyopaque,
+        enc_out: *?*anyopaque,
+        ec_out: *shim.EncoderCache,
+        prev_handle: *?streaming_mod.ActiveLayerHandle,
+        hooks: anytype,
+    ) i32 {
         const slot_cap = self.exec.cache.slots.len;
         if (slot_cap == 0) return -1;
         const smap = vc.bufPtr(u32, self.b_slot_map)[0..self.num_experts];
         const smap_slice = self.slotMapSlice();
         const has_shared = if (@hasDecl(@TypeOf(hooks), "hasShared")) hooks.hasShared() else true;
 
+        if (self.prof_enabled) self.prof.wave_layers += 1;
         if (active_ids.len == 0) {
             if (can_pipeline_next) {
                 cb_out.* = mtl.dmlx_mtl_cmdbuf_create(self.queue, self.unretained_cb) orelse return -1;
@@ -417,12 +569,20 @@ pub const StreamingMoeEngine = struct {
                 defer if (handle_owned) self.exec.endLayer(&handle);
 
                 if (is_last_wave and la_pol.enabled and la_ids.len > 0) {
-                    const pf_budget = @min(la_ids.len, @min(la_pol.pf_cap, @max(@as(usize, 8), slot_cap / 2)));
-                    _ = self.exec.prefetchExpertsWeighted(li + 1, la_ids, la_weights, pf_budget, is_multi_prefill);
+                    if (la_target_se) |tse| {
+                        const target_cap = tse.exec.cache.slots.len;
+                        const pf_budget = @min(la_ids.len, @min(la_pol.pf_cap, @max(@as(usize, 8), target_cap / 2)));
+                        const enq = tse.exec.prefetchExpertsWeighted(la_target_li, la_ids, la_weights, pf_budget, is_multi_prefill);
+                        if (tse.prof_enabled) {
+                            tse.prof.la_dispatched += 1;
+                            tse.prof.la_experts_enqueued += enq;
+                        }
+                    }
                 }
 
                 const overlap_missing = (handle.plan.missing_count > 0 and (handle.plan.resident_count > 0 or !sh_encoded));
                 if (overlap_missing) {
+                    if (self.prof_enabled) self.prof.wave_overlap_cnt += 1;
                     if (handle.plan.resident_count > 0) {
                         @memset(smap, 0xFFFF_FFFF);
                         for (0..handle.plan.resident_count) |ri| {
@@ -447,8 +607,12 @@ pub const StreamingMoeEngine = struct {
                     shim.release(&enc_res);
                     mtl.dmlx_mtl_cmdbuf_commit(cb_res);
 
+                    const t_w0 = if (self.prof_enabled) vc.nowMs() else 0.0;
                     const wait_res = self.exec.waitMissing(&handle);
+                    if (self.prof_enabled) self.prof.wave_wait_ms += vc.nowMs() - t_w0;
+                    const t_g0 = if (self.prof_enabled) vc.nowMs() else 0.0;
                     mtl.dmlx_mtl_cmdbuf_wait(cb_res);
+                    if (self.prof_enabled) self.prof.wave_gpu_ms += vc.nowMs() - t_g0;
                     const res_err = mtl.dmlx_mtl_cmdbuf_has_error(cb_res);
                     shim.release(&cb_res);
                     if (res_err != 0) return -1;
@@ -459,7 +623,9 @@ pub const StreamingMoeEngine = struct {
                         smap[handle.plan.missing_expert_ids[mi]] = @intCast(handle.plan.missing_slots[mi]);
                     }
                 } else {
+                    const t_w0 = if (self.prof_enabled) vc.nowMs() else 0.0;
                     self.exec.waitMissing(&handle) catch return -1;
+                    if (self.prof_enabled) self.prof.wave_wait_ms += vc.nowMs() - t_w0;
                     @memset(smap, 0xFFFF_FFFF);
                     for (0..handle.plan.total_count) |i| {
                         smap[wave_ids[i]] = @intCast(handle.plan.slot_for_expert[i]);
@@ -467,6 +633,7 @@ pub const StreamingMoeEngine = struct {
                 }
 
                 if (is_last_wave and can_pipeline_next and slot_cap >= wave_ids.len + 16) {
+                    if (self.prof_enabled) self.prof.wave_pipelined += 1;
                     cb_out.* = mtl.dmlx_mtl_cmdbuf_create(self.queue, self.unretained_cb) orelse return -1;
                     enc_out.* = mtl.dmlx_mtl_enc_compute(cb_out.*, self.enc_concurrent) orelse {
                         shim.release(cb_out);
@@ -498,7 +665,9 @@ pub const StreamingMoeEngine = struct {
                 }
                 mtl.dmlx_mtl_enc_end(enc_moe);
                 shim.release(&enc_moe);
+                const t_g0 = if (self.prof_enabled) vc.nowMs() else 0.0;
                 if (mtl.dmlx_mtl_cmdbuf_commit_and_wait(cb_moe, "dmlx_stream_moe") != 0) return -1;
+                if (self.prof_enabled) self.prof.wave_gpu_ms += vc.nowMs() - t_g0;
 
                 w_off = w_end;
             }
@@ -591,22 +760,24 @@ test "StreamingMoeEngine: lookahead policy, resident_map lifecycle, and EMA cool
     try std.testing.expect(rmap[16 + 7] != streaming_mod.LrfuExpertCache.RESIDENT_NONE);
     try std.testing.expectEqual(streaming_mod.LrfuExpertCache.RESIDENT_NONE, rmap[16 + 8]);
 
-    // Warm roomy cache (75% >= 60%): S=1 skips lookahead; S=6 enables weight>=2 cap=8.
+    // Warm full cache (free_len == 0): decode skips lookahead to protect hot working set,
+    // while multi-token prefill keeps bounded lookahead active.
     try std.testing.expect(!eng.lookaheadPolicy(0, 1, false).enabled);
-    const p_s6 = eng.lookaheadPolicy(0, 6, false);
-    try std.testing.expect(p_s6.enabled and p_s6.warm_high_conf and p_s6.pf_cap == 8);
-    // rankLookahead filters out 1-token predictions when warm_high_conf is set.
+    try std.testing.expect(!eng.lookaheadPolicy(0, 6, false).enabled);
+    const p_pf = eng.lookaheadPolicy(0, 64, true);
+    try std.testing.expect(p_pf.enabled and !p_pf.warm_high_conf and p_pf.pf_cap == 24);
     const la_buf = vc.bufPtr(u32, eng.b_la_counts)[0..16];
     @memset(la_buf, 0);
     la_buf[3] = 4;
-    la_buf[5] = 2;
-    la_buf[9] = 1;
+    la_buf[5] = 3;
+    la_buf[9] = 2;
     var r_ids: [16]u32 = undefined;
     var r_wts: [16]u32 = undefined;
-    const n_la = eng.rankLookahead(p_s6, &r_ids, &r_wts);
-    try std.testing.expectEqual(@as(usize, 2), n_la);
+    const n_la = eng.rankLookahead(p_pf, &r_ids, &r_wts);
+    try std.testing.expectEqual(@as(usize, 3), n_la);
     try std.testing.expectEqual(@as(u32, 3), r_ids[0]);
     try std.testing.expectEqual(@as(u32, 5), r_ids[1]);
+    try std.testing.expectEqual(@as(u32, 9), r_ids[2]);
 
     // Warm cache activates speculative session; repeated short runs engage cooldown.
     var sess = eng.beginSpecSession(6, true, 0);

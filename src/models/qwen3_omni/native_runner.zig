@@ -435,6 +435,11 @@ pub const Qwen3OmniNativeRunner = struct {
 
         const prefix_slots = prefix_table.PrefixCache(PrefixSnap, MAX_PREFIX_SLOTS).initDefault();
         const model_tag = if (model_path.len > 0) model_path else "qwen3_omni";
+        var cal_profile_buf: [24]u8 = undefined;
+        const cal_profile = if (streaming_moe) |st|
+            native_spec.NativeCalibration.formatStreamingProfileTag(&cal_profile_buf, st.cache.slots.len, MAX_LAYERS * 128)
+        else
+            "";
         self.* = .{
             .allocator = allocator,
             .rt = rt,
@@ -457,7 +462,7 @@ pub const Qwen3OmniNativeRunner = struct {
                 prefix_slots.max_bytes,
                 MAX_PREFIX_SLOTS,
             ),
-            .spec = native_spec.NativeSpecPlanner.initWithCalibration(allocator, spec_max, model_path),
+            .spec = native_spec.NativeSpecPlanner.initWithCalibrationProfile(allocator, spec_max, model_path, cal_profile),
         };
         return self;
     }

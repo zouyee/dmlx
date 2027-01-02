@@ -4065,6 +4065,55 @@ kernel void ink2_router_spec_check(
     }
 }
 
+kernel void ink2_la_router_topk8_counts(
+    const device float* logits_in [[buffer(0)]],
+    const device float* rbias     [[buffer(1)]],
+    device uint* out_counts       [[buffer(2)]],
+    constant uint& S              [[buffer(3)]],
+    uint tid                      [[thread_index_in_threadgroup]]
+) {
+    const uint lane = tid & 31u, sg = tid >> 5u;
+    threadgroup atomic_uint tg_cnt[128];
+    if (tid < 128u) atomic_store_explicit(&tg_cnt[tid], 0u, memory_order_relaxed);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint row = sg; row < S; row += 8u) {
+        const device float* lr = logits_in + ulong(row) * 128ul;
+        float bia[4];
+        bool taken[4] = {false, false, false, false};
+        #pragma clang loop unroll(full)
+        for (uint j = 0u; j < 4u; ++j) {
+            const uint e = lane + j * 32u;
+            const float b = dmlx_sigmoid(lr[e]) + rbias[e];
+            const bool bad_b = ((as_type<uint>(b) & 0x7F800000u) == 0x7F800000u) && ((as_type<uint>(b) & 0x007FFFFFu) != 0u);
+            bia[j] = bad_b ? -FLT_MAX : b;
+        }
+        for (uint k = 0u; k < 8u; ++k) {
+            float v = -INFINITY;
+            uint idx = 128u;
+            #pragma clang loop unroll(full)
+            for (uint j = 0u; j < 4u; ++j) {
+                if (!taken[j]) {
+                    const uint e = lane + j * 32u;
+                    const float bv = bia[j];
+                    if (bv > v || (bv == v && e < idx)) { v = bv; idx = e; }
+                }
+            }
+            for (ushort o = 16u; o > 0u; o >>= 1) {
+                const float ov = simd_shuffle_down(v, o);
+                const uint oi = simd_shuffle_down(idx, o);
+                if (ov > v || (ov == v && oi < idx)) { v = ov; idx = oi; }
+            }
+            uint win = simd_broadcast(idx, 0);
+            if (win >= 128u) win = k;
+            if ((win & 31u) == lane) taken[win >> 5u] = true;
+            if (lane == 0u) atomic_fetch_add_explicit(&tg_cnt[win], 1u, memory_order_relaxed);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid < 128u) out_counts[tid] = atomic_load_explicit(&tg_cnt[tid], memory_order_relaxed);
+}
+
 kernel void ink2_moe_nvfp4_gate_up_stream(
     const device bfloat16_t* x [[buffer(0)]], const device uchar* slab [[buffer(1)]],
     const device uint* slot_map [[buffer(2)]], const device int* rowmap [[buffer(3)]],

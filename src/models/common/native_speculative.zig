@@ -74,8 +74,17 @@ pub const NativeSpecPlanner = struct {
     /// keyed by `(hardware_signature, model_id)`. Models using `stepTree()` get
     /// cost-aware depth selection and OLS `c0/c1` verify-cost fitting automatically.
     pub fn initWithCalibration(allocator: std.mem.Allocator, max_nodes: usize, model_id: []const u8) NativeSpecPlanner {
+        return initWithCalibrationProfile(allocator, max_nodes, model_id, "");
+    }
+
+    pub fn initWithCalibrationProfile(
+        allocator: std.mem.Allocator,
+        max_nodes: usize,
+        model_id: []const u8,
+        profile_tag: []const u8,
+    ) NativeSpecPlanner {
         var self = init(allocator, max_nodes);
-        self.cal = NativeCalibration.init(allocator, model_id);
+        self.cal = NativeCalibration.initWithProfile(allocator, model_id, profile_tag);
         return self;
     }
 

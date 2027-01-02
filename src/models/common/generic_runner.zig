@@ -118,8 +118,13 @@ pub const GenericNativeRunner = struct {
         if (model_path.len > 0) {
             self.model_tag = self.allocator.dupe(u8, model_path) catch null;
             const prev_max = self.engine.recommendedSpecDraftCap(self.spec.max_nodes);
+            var cal_profile_buf: [24]u8 = undefined;
+            const cal_profile = if (self.engine.streamingCoverage()) |cov|
+                spec_mod.NativeCalibration.formatStreamingProfileTag(&cal_profile_buf, cov.slots, cov.total)
+            else
+                "";
             self.spec.deinit();
-            self.spec = spec_mod.NativeSpecPlanner.initWithCalibration(self.allocator, prev_max, model_path);
+            self.spec = spec_mod.NativeSpecPlanner.initWithCalibrationProfile(self.allocator, prev_max, model_path, cal_profile);
         }
         const tag = if (model_path.len > 0) model_path else self.engine.recipe.arch_name;
         const mhash = nvme_mod.hashTokensAndModel(tag, self.engine.kv_bits, &.{});

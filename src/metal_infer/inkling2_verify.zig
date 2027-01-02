@@ -451,6 +451,7 @@ const Ink2EngineImpl = struct {
     p_rel_tree_sdpa_combine_wht: ?*anyopaque = null,
     p_pf_rel_block_sdpa_paged: ?*anyopaque = null,
     p_router_spec_check: ?*anyopaque = null,
+    p_la_router_topk8_counts: ?*anyopaque = null,
     p_moe_nvfp4_gate_up_stream: ?*anyopaque = null,
     p_moe_nvfp4_down_stream: ?*anyopaque = null,
     p_moe_mxfp8_gate_up_stream: ?*anyopaque = null,
@@ -578,6 +579,7 @@ const Ink2EngineImpl = struct {
     buf_tape_conv_in: ?*anyopaque = null,
     buf_conv_commit_descs: ?*anyopaque = null,
     buf_stream_visit_trace: ?*anyopaque = null,
+    buf_la_logits: ?*anyopaque = null,
 
     tape: [MAX_VISITS]Ink2VisitTape = .{Ink2VisitTape{}} ** MAX_VISITS,
     k_wrap: [MAX_BATCH_SLOTS][MAX_VISITS]vc.CachedBufSlice = .{.{vc.CachedBufSlice{}} ** MAX_VISITS} ** MAX_BATCH_SLOTS,
@@ -621,6 +623,7 @@ const Ink2EngineImpl = struct {
     pf_tv: ?*anyopaque = null,
     pf_conv_in: [4]?*anyopaque = .{null} ** 4,
     pf_router_logits: ?*anyopaque = null,
+    pf_la_logits: ?*anyopaque = null,
     pf_eids: ?*anyopaque = null,
     pf_rw: ?*anyopaque = null,
     pf_rowmap: ?*anyopaque = null,
@@ -1917,6 +1920,24 @@ fn encodeVisit(
             return 0;
         }
 
+        var la_pol = stream_eng_mod.StreamingMoeEngine.LookaheadPolicy{};
+        var la_target_se: ?*stream_eng_mod.StreamingMoeEngine = null;
+        var la_target_li: usize = 0;
+        if (logical + 1 < eng.num_visits and eng.buf_la_logits != null and eng.p_la_router_topk8_counts != null) {
+            const next_phys: usize = @intCast(ink2VisitPhysical(eng, logical + 1));
+            const next_tier = eng.streamTierForPhys(next_phys);
+            la_pol = next_tier.se.lookaheadPolicyForTarget(next_tier.tier_li, Lu, false);
+            if (la_pol.enabled) {
+                la_target_se = next_tier.se;
+                la_target_li = next_tier.tier_li;
+                const next_lb = &eng.layers[next_phys];
+                const ce_la = vc.CmdEncoder.init(enc, ec);
+                ce_la.runTg(eng.p_moe_router_gemm, .{ eng.buf_mlp_in_h, next_lb.router_w_f32, eng.buf_la_logits, [2]u32{ H, Lu } }, .{ if (L <= 8) 64 else 128, 1, 1 }, .{ 96, 1, 1 });
+                maybeBarrier(enc, prof);
+                ce_la.runTg(eng.p_la_router_topk8_counts, .{ eng.buf_la_logits, next_lb.router_bias_f32, next_tier.se.b_la_counts, Lu }, .{ 1, 1, 1 }, .{ 256, 1, 1 });
+            }
+        }
+
         mtl.dmlx_mtl_enc_end(enc_p.*);
         shim.release(enc_p);
         if (mtl.dmlx_mtl_cmdbuf_commit_and_wait(cb_p.*, "ink2_stream_router") != 0) {
@@ -1930,6 +1951,9 @@ fn encodeVisit(
         var active_ids: [128]u32 = undefined;
         var active_weights: [128]u32 = undefined;
         const act = collectInk2ActiveFromMeta(eng.buf_active_meta, &active_ids, &active_weights);
+        var la_ranked: [128]u32 = undefined;
+        var la_weights: [128]u32 = undefined;
+        const n_la: usize = if (la_target_se) |tse| tse.rankLookahead(la_pol, &la_ranked, &la_weights) else 0;
         const hooks = Ink2VerifyStreamHooks{
             .eng = eng,
             .se = tier.se,
@@ -1944,13 +1968,15 @@ fn encodeVisit(
             .slot_visits = slot_visits,
             .prof = prof,
         };
-        const rc = tier.se.executeLayerWaves(
+        const rc = tier.se.executeLayerWavesWithTarget(
             tier.tier_li,
             active_ids[0..act.n_active],
             active_weights[0..act.n_active],
-            .{},
-            &.{},
-            &.{},
+            la_pol,
+            la_target_se,
+            la_target_li,
+            la_ranked[0..n_la],
+            la_weights[0..n_la],
             false,
             true,
             cb_p,
@@ -2355,11 +2381,14 @@ fn verifyTreeBatchImpl(
         const cd_ptr = if (spec_sess.is_single_tok) &primary_se.spec_cooldown_dec1 else &primary_se.spec_cooldown_tree;
         if (cd_ptr.* > 0) {
             cd_ptr.* -= 1;
+            if (primary_se.prof_enabled) primary_se.prof.spec_sessions_cooldown += 1;
         } else {
             if (eng.stream_nvfp4) |*s| s.exec.reapPrefetchCancelQueued();
             if (eng.stream_mxfp8) |*s| s.exec.reapPrefetchCancelQueued();
-            const pc = &primary_se.exec.cache;
-            spec_sess.active = (pc.free_len == 0 or (pc.hits >= 512 and pc.hits >= pc.misses * 3));
+            spec_sess.active = primary_se.isSpecWarm();
+            if (primary_se.prof_enabled) {
+                if (spec_sess.active) primary_se.prof.spec_sessions_started += 1 else primary_se.prof.spec_sessions_cold += 1;
+            }
         }
     }
 
@@ -2470,43 +2499,43 @@ fn verifyTreeBatchImpl(
         status[1] = mtl.dmlx_mtl_enc_get_indirect_gate_cursor();
         mtl.dmlx_mtl_enc_end(enc);
         shim.release(&enc);
+        const t_scb0 = if (primary_se.prof_enabled) vc.nowMs() else 0.0;
         if (mtl.dmlx_mtl_cmdbuf_commit_and_wait(cb, "inkling2_stream_spec") != 0) return -1;
+        if (primary_se.prof_enabled) {
+            primary_se.prof.spec_cb_ms += vc.nowMs() - t_scb0;
+            primary_se.prof.spec_segments += 1;
+        }
         shim.release(&cb);
         prev_pinned.release();
 
         spec_sess.attempts += 1;
         const miss_raw = status[0];
         if (miss_raw == 0xFFFF_FFFF) {
-            spec_sess.hit_layers += nv - spec_sess.seg_start_li;
+            const hl = nv - spec_sess.seg_start_li;
+            spec_sess.hit_layers += hl;
+            if (primary_se.prof_enabled) {
+                primary_se.prof.spec_all_hit += 1;
+                primary_se.prof.spec_hit_layers += hl;
+            }
             recordInk2VisitSpecHits(eng, spec_sess.seg_start_li, nv);
-            const ema_ptr = if (spec_sess.is_single_tok) &primary_se.spec_ema_dec1 else &primary_se.spec_ema_tree;
-            const cd_ptr = if (spec_sess.is_single_tok) &primary_se.spec_cooldown_dec1 else &primary_se.spec_cooldown_tree;
-            const avg_run: f32 = @as(f32, @floatFromInt(spec_sess.hit_layers)) / @as(f32, @floatFromInt(spec_sess.attempts));
-            ema_ptr.* = 0.70 * ema_ptr.* + 0.30 * avg_run;
-            if (ema_ptr.* < 4.5) cd_ptr.* = 8;
+            primary_se.updateRunGate(&spec_sess);
             spec_sess.committed = true;
             break;
         }
         if (miss_raw >= nv) return -1;
         const miss_v: usize = miss_raw;
-        spec_sess.hit_layers += miss_v - spec_sess.seg_start_li;
+        const hl = miss_v - spec_sess.seg_start_li;
+        spec_sess.hit_layers += hl;
+        if (primary_se.prof_enabled) {
+            primary_se.prof.spec_aborts += 1;
+            primary_se.prof.spec_hit_layers += hl;
+        }
         recordInk2VisitSpecHits(eng, spec_sess.seg_start_li, miss_v);
         n_blocks = n_blocks_after[miss_v];
         bank_n_blocks = bank_after[miss_v];
         if (resolveInk2SpecMissVisit(eng, miss_v, L, n_slots, slot_L[0..n_slots], slot_row_off[0..n_slots], slot_visits[0..n_slots], &cb, &enc, &ec, &prev_pinned, &prof) != 0) return -1;
         encodeInk2VisitPostOps(enc.?, &ec, eng, &scr, miss_v, n_blocks, &prelude_n_blocks, &bank_n_blocks, L, &prof);
-
-        spec_sess.consec_misses = if (miss_v == spec_sess.seg_start_li) spec_sess.consec_misses + 1 else 0;
-        spec_sess.misses += 1;
-        spec_sess.seg_start_li = miss_v + 1;
-        if (spec_sess.seg_start_li >= nv or spec_sess.consec_misses >= 2 or spec_sess.misses >= 8) {
-            const ema_ptr = if (spec_sess.is_single_tok) &primary_se.spec_ema_dec1 else &primary_se.spec_ema_tree;
-            const cd_ptr = if (spec_sess.is_single_tok) &primary_se.spec_cooldown_dec1 else &primary_se.spec_cooldown_tree;
-            const avg_run: f32 = @as(f32, @floatFromInt(spec_sess.hit_layers)) / @as(f32, @floatFromInt(spec_sess.attempts));
-            ema_ptr.* = 0.70 * ema_ptr.* + 0.30 * avg_run;
-            if (ema_ptr.* < 4.5) cd_ptr.* = 8;
-            spec_sess.active = false;
-        }
+        primary_se.advanceAfterSpecMissTotal(&spec_sess, miss_v, nv);
     }
 
     const t_end0 = vc.nowMs();
@@ -2591,6 +2620,7 @@ fn ensurePfScratch(eng: *Ink2EngineImpl) bool {
         .{ .slot = &eng.pf_conv_in[2], .bytes = PF_MAX_L * H * 2, .private = true },
         .{ .slot = &eng.pf_conv_in[3], .bytes = PF_MAX_L * H * 2, .private = true },
         .{ .slot = &eng.pf_router_logits, .bytes = PF_MAX_L * 128 * 4, .private = true },
+        .{ .slot = &eng.pf_la_logits, .bytes = if (eng.is_streaming_moe) PF_MAX_L * 128 * 4 else 64, .private = true },
         .{ .slot = &eng.pf_eids, .bytes = PF_MAX_L * 8 * 4, .private = true },
         .{ .slot = &eng.pf_rw, .bytes = PF_MAX_L * 8 * 4, .private = true },
         .{ .slot = &eng.pf_rowmap, .bytes = PF_MAX_L * 8 * 4, .private = true },
@@ -3031,6 +3061,24 @@ fn encodeVisitPf(
         }
     }
     if (eng.is_streaming_moe) {
+        var la_pol = stream_eng_mod.StreamingMoeEngine.LookaheadPolicy{};
+        var la_target_se: ?*stream_eng_mod.StreamingMoeEngine = null;
+        var la_target_li: usize = 0;
+        if (next_phys >= 0 and eng.pf_la_logits != null and eng.p_la_router_topk8_counts != null) {
+            const la_next_phys: usize = @intCast(next_phys);
+            const next_tier = eng.streamTierForPhys(la_next_phys);
+            la_pol = next_tier.se.lookaheadPolicyForTarget(next_tier.tier_li, Su, S > 1);
+            if (la_pol.enabled) {
+                la_target_se = next_tier.se;
+                la_target_li = next_tier.tier_li;
+                const next_lb = &eng.layers[la_next_phys];
+                const ce_la = vc.CmdEncoder.init(enc, ec);
+                ce_la.runTg(eng.p_pf_moe_router_gemm, .{ eng.pf_mlp_in_h, next_lb.router_w_f32, eng.pf_la_logits, [2]u32{ H, Su } }, .{ 2, (Su + 63) / 64, 1 }, .{ 128, 1, 1 });
+                maybeBarrier(enc, prof);
+                ce_la.runTg(eng.p_la_router_topk8_counts, .{ eng.pf_la_logits, next_lb.router_bias_f32, next_tier.se.b_la_counts, Su }, .{ 1, 1, 1 }, .{ 256, 1, 1 });
+            }
+        }
+
         mtl.dmlx_mtl_enc_end(enc_p.*);
         shim.release(enc_p);
         if (mtl.dmlx_mtl_cmdbuf_commit_and_wait(cb_p.*, "ink2_pf_stream_router") != 0) {
@@ -3045,6 +3093,9 @@ fn encodeVisitPf(
         var active_ids: [128]u32 = undefined;
         var active_weights: [128]u32 = undefined;
         const act = collectInk2ActiveFromMeta(eng.pf_active_meta, &active_ids, &active_weights);
+        var la_ranked: [128]u32 = undefined;
+        var la_weights: [128]u32 = undefined;
+        const n_la: usize = if (la_target_se) |tse| tse.rankLookahead(la_pol, &la_ranked, &la_weights) else 0;
         const hooks = Ink2PrefillStreamHooks{
             .eng = eng,
             .se = tier.se,
@@ -3058,13 +3109,15 @@ fn encodeVisitPf(
             .use_wide_mxfp8 = use_wide_mxfp8,
             .prof = prof,
         };
-        const rc = tier.se.executeLayerWaves(
+        const rc = tier.se.executeLayerWavesWithTarget(
             tier.tier_li,
             active_ids[0..act.n_active],
             active_weights[0..act.n_active],
-            .{},
-            &.{},
-            &.{},
+            la_pol,
+            la_target_se,
+            la_target_li,
+            la_ranked[0..n_la],
+            la_weights[0..n_la],
             S > 1,
             true,
             cb_p,
@@ -3304,6 +3357,7 @@ pub export fn inkling2_native_create(desc_opt: ?*const Ink2ModelDesc) callconv(.
         .{ .field = "p_rel_tree_sdpa_combine_wht", .kernel = "ink2_rel_tree_sdpa_combine_wht", .required = false },
         .{ .field = "p_pf_rel_block_sdpa_paged", .kernel = "ink2_pf_rel_block_sdpa_paged", .required = false },
         .{ .field = "p_router_spec_check", .kernel = "ink2_router_spec_check", .required = false },
+        .{ .field = "p_la_router_topk8_counts", .kernel = "ink2_la_router_topk8_counts", .required = false },
         .{ .field = "p_moe_nvfp4_gate_up_stream", .kernel = "ink2_moe_nvfp4_gate_up_stream", .required = false },
         .{ .field = "p_moe_nvfp4_down_stream", .kernel = "ink2_moe_nvfp4_down_stream", .required = false },
         .{ .field = "p_moe_mxfp8_gate_up_stream", .kernel = "ink2_moe_mxfp8_gate_up_stream", .required = false },
@@ -3366,6 +3420,11 @@ pub export fn inkling2_native_create(desc_opt: ?*const Ink2ModelDesc) callconv(.
             };
             se.enc_concurrent = 1;
             se.unretained_cb = 0;
+            // Inkling-2's 48-visit looped graph encodes ~1,200 dispatches/CB (~3 ms), so
+            // single-token speculative CBs require a higher break-even run length than 48L flat MoE.
+            se.spec_min_run_dec1 = 4.5;
+            se.spec_cooldown_dec1_steps = 8;
+            se.spec_max_misses_dec1 = 6;
             eng.stream_nvfp4 = se;
         }
         if (desc.streaming_mxfp8) |exec_raw| {
@@ -3394,10 +3453,14 @@ pub export fn inkling2_native_create(desc_opt: ?*const Ink2ModelDesc) callconv(.
             };
             se.enc_concurrent = 1;
             se.unretained_cb = 0;
+            se.spec_min_run_dec1 = 4.5;
+            se.spec_cooldown_dec1_steps = 8;
+            se.spec_max_misses_dec1 = 6;
             eng.stream_mxfp8 = se;
         }
         eng.buf_stream_visit_trace = vc.allocShared(dev, MAX_VISITS * @as(usize, @intCast(eng.num_experts)), &rl);
-        if (eng.buf_stream_visit_trace == null) {
+        eng.buf_la_logits = vc.allocPrivate(dev, MAX_L * @as(usize, @intCast(eng.num_experts)) * 4, &rl);
+        if (eng.buf_stream_visit_trace == null or eng.buf_la_logits == null) {
             eng.deinit();
             alloc.destroy(eng);
             return null;

@@ -510,6 +510,10 @@ pub fn streamingMoeLookahead() bool {
     return envBoolDefaultTrue("DMLX_MOE_LOOKAHEAD");
 }
 
+pub fn streamingMoeProf() bool {
+    return envFlagSet("DMLX_STREAMING_PROF");
+}
+
 pub fn streamingMoePackedDir(allow_legacy_q4: bool) ?[]const u8 {
     return envStr("DMLX_MOE_PACKED_DIR") orelse
         (if (allow_legacy_q4) envStr("DMLX_Q4_PACKED_DIR") else null);

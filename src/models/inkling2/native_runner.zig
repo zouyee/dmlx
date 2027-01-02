@@ -699,6 +699,11 @@ pub const Inkling2NativeRunner = struct {
 
         const tag = if (model_path.len > 0) model_path else "inkling2_native";
         const mhash = nvme_mod.hashTokensAndModel(tag, if (use_paged_global or use_q8) 8 else 16, &.{});
+        var cal_profile_buf: [24]u8 = undefined;
+        const cal_profile = if (streaming_active)
+            native_spec.NativeCalibration.formatStreamingProfileTag(&cal_profile_buf, streaming_moe.totalSlots(), MAX_PHYS * cfg.n_routed_experts)
+        else
+            "";
 
         self.* = .{
             .allocator = allocator,
@@ -716,7 +721,7 @@ pub const Inkling2NativeRunner = struct {
             .streaming_moe = streaming_moe,
             .eng = eng,
             .max_draft_nodes = spec_max,
-            .spec = native_spec.NativeSpecPlanner.initWithCalibration(allocator, spec_max, model_path),
+            .spec = native_spec.NativeSpecPlanner.initWithCalibrationProfile(allocator, spec_max, model_path, cal_profile),
             .ms_prefix = multi_slot_prefix.MultiSlotPrefixManager.init(
                 allocator,
                 mhash,
