@@ -30,6 +30,7 @@ const draft_tree = @import("../common/draft_tree.zig");
 const generation = @import("../../generation.zig");
 const metrics_mod = @import("../../metrics.zig");
 const expert_residency = @import("../common/expert_residency.zig");
+const streaming_mod = @import("../common/streaming_moe.zig");
 const prefix_mod = @import("native_prefix.zig");
 const multi_slot_prefix = @import("../common/multi_slot_prefix.zig");
 const prefix_table = @import("../common/prefix_slot_table.zig");
@@ -118,6 +119,7 @@ pub const Qwen4NativeRunner = struct {
     rt: MetalRuntime,
     weights: Qwen4NativeWeights,
     states: Qwen4NativeStates,
+    streaming_moe: ?*streaming_mod.StreamingMoeExecutor = null,
     eng: *qwen4_nv.Qwen4NativeEngine,
     ane_inited: bool = false,
     ane_qkvz: ?*qwen4_ane_mod.Qwen4Ane = null,
@@ -381,25 +383,88 @@ pub const Qwen4NativeRunner = struct {
         };
     }
 
+    fn resolveStreamingConfig(allocator: std.mem.Allocator, model_path: []const u8) ?streaming_mod.Q4SwitchStreamingConfig {
+        return streaming_mod.resolveQ4SwitchStreamingConfig(
+            allocator,
+            model_path,
+            40,
+            256,
+            2048,
+            512,
+            4 * 1024 * 1024 * 1024,
+            true,
+        );
+    }
+
+    fn initStreamingMoe(
+        allocator: std.mem.Allocator,
+        model_path: []const u8,
+        packed_dir: []const u8,
+        n_slots: usize,
+        layout: streaming_mod.Q4G64ExpertLayout,
+        explicit_cache_budget: bool,
+    ) !*streaming_mod.StreamingMoeExecutor {
+        var idx = try st_mod.buildIndex(allocator, model_path);
+        defer idx.deinit();
+        var pool = st_mod.FdPool.init(allocator);
+        defer pool.deinit();
+        const pfx: []const u8 = if (idx.get("language_model.model.embed_tokens.weight") != null)
+            "language_model.model."
+        else
+            "model.";
+        return streaming_mod.initQ4SwitchStreamingExecutor(
+            allocator,
+            &idx,
+            &pool,
+            pfx,
+            40,
+            256,
+            packed_dir,
+            n_slots,
+            layout,
+            explicit_cache_budget,
+        );
+    }
+
     fn createNativeEngine(
         weights: *const Qwen4NativeWeights,
         rt: *const MetalRuntime,
         tap_ids: ?[]const usize,
         capture_qsa_topk: bool,
         log_residency: bool,
+        streaming_moe: ?*streaming_mod.StreamingMoeExecutor,
+        streaming_slot_stride: usize,
+        streaming_lookahead: bool,
     ) !*qwen4_nv.Qwen4NativeEngine {
         var layer_descs: [40]qwen4_nv.Qwen4LayerDesc = undefined;
         var model_desc: qwen4_nv.Qwen4ModelDesc = undefined;
         weights.fillModelDesc(tap_ids, &layer_descs, &model_desc);
         if (capture_qsa_topk) model_desc.capture_qsa_topk = 1;
-        var routed_bytes: u64 = 0;
-        for (layer_descs[0..@intCast(model_desc.num_layers)]) |ld| {
-            routed_bytes += ld.sw_gate_up.w.nbytes + ld.sw_gate_up.scales.nbytes + ld.sw_gate_up.biases.nbytes;
-            routed_bytes += ld.sw_down.w.nbytes + ld.sw_down.scales.nbytes + ld.sw_down.biases.nbytes;
+        if (streaming_moe) |st| {
+            model_desc.streaming_moe = @ptrCast(st);
+            model_desc.streaming_slab_ptr = @ptrCast(st.cache.slab.ptr);
+            model_desc.streaming_slab_bytes = st.cache.slab.len;
+            model_desc.streaming_slot_stride = @intCast(streaming_slot_stride);
+            model_desc.streaming_lookahead = if (streaming_lookahead) 1 else 0;
+            model_desc.unpin_routed_experts = 1;
+            if (log_residency) {
+                std.log.info("[qwen4_native] StreamingMoE active (slots={d}, slab={d} MiB, stride={d} KiB, lookahead={})", .{
+                    st.cache.slots.len,
+                    st.cache.slab.len >> 20,
+                    streaming_slot_stride / 1024,
+                    streaming_lookahead,
+                });
+            }
+        } else {
+            var routed_bytes: u64 = 0;
+            for (layer_descs[0..@intCast(model_desc.num_layers)]) |ld| {
+                routed_bytes += ld.sw_gate_up.w.nbytes + ld.sw_gate_up.scales.nbytes + ld.sw_gate_up.biases.nbytes;
+                routed_bytes += ld.sw_down.w.nbytes + ld.sw_down.scales.nbytes + ld.sw_down.biases.nbytes;
+            }
+            const res_plan = expert_residency.resolveForHost(rt.allocatedBytes(), routed_bytes, 0, 0);
+            model_desc.unpin_routed_experts = if (res_plan.pin_routed_experts) 0 else 1;
+            if (log_residency) res_plan.logIfUnpinned("qwen4_native");
         }
-        const res_plan = expert_residency.resolveForHost(rt.allocatedBytes(), routed_bytes, 0, 0);
-        model_desc.unpin_routed_experts = if (res_plan.pin_routed_experts) 0 else 1;
-        if (log_residency) res_plan.logIfUnpinned("qwen4_native");
         return qwen4_nv.qwen4_native_create(&model_desc) orelse return error.Qwen4NativeEngineCreateFailed;
     }
 
@@ -422,13 +487,29 @@ pub const Qwen4NativeRunner = struct {
         self.rt = try MetalRuntime.init(0.70);
         errdefer self.rt.deinit();
 
-        self.weights = try Qwen4NativeWeights.load(allocator, &self.rt, model_path);
+        const stream_cfg = resolveStreamingConfig(allocator, model_path);
+        defer if (stream_cfg) |sc| allocator.free(sc.packed_dir);
+
+        self.streaming_moe = null;
+        var stream_stride: usize = 0;
+        var stream_lookahead: bool = true;
+        if (stream_cfg) |sc| {
+            self.streaming_moe = try initStreamingMoe(allocator, model_path, sc.packed_dir, sc.n_slots, sc.layout, sc.explicit_cache_budget);
+            stream_stride = sc.layout.stride_bytes;
+            stream_lookahead = sc.lookahead;
+        }
+        errdefer if (self.streaming_moe) |st| {
+            st.deinit();
+            allocator.destroy(st);
+        };
+
+        self.weights = try Qwen4NativeWeights.loadWithOptions(allocator, &self.rt, model_path, self.streaming_moe != null);
         errdefer self.weights.deinit();
 
         self.states = try Qwen4NativeStates.init(allocator, &self.rt, &self.weights.cfg);
         errdefer self.states.deinit();
 
-        self.eng = try createNativeEngine(&self.weights, &self.rt, tap_ids, false, true);
+        self.eng = try createNativeEngine(&self.weights, &self.rt, tap_ids, false, true, self.streaming_moe, stream_stride, stream_lookahead);
         errdefer qwen4_nv.qwen4_native_destroy(self.eng);
 
         const h: usize = @intCast(self.weights.cfg.hidden_size);
@@ -561,7 +642,14 @@ pub const Qwen4NativeRunner = struct {
         if (self.ane_qkvz) |a| qwen4_ane_mod.qwen4_ane_destroy(a);
         if (self.ane_out) |a| qwen4_ane_mod.qwen4_ane_destroy(a);
         if (self.ane_sh) |a| qwen4_ane_mod.qwen4_ane_sh_destroy(a);
+        // Destroy Metal engine BEFORE freeing StreamingMoeExecutor so Metal releases
+        // its zero-copy `stream_slab` wrapper prior to freeing the DMA slab.
         qwen4_nv.qwen4_native_destroy(self.eng);
+        if (self.streaming_moe) |st| {
+            st.deinit();
+            self.allocator.destroy(st);
+            self.streaming_moe = null;
+        }
         self.allocator.free(self.embed_scratch);
         self.states.deinit();
         self.weights.deinit();
@@ -783,6 +871,9 @@ pub const Qwen4NativeRunner = struct {
         freed += self.prefix_store.reclaimMultiSlotIdle(qwen4_nv.qwen4_native_paged_kv_ptr(self.eng));
         if (qwen4_nv.qwen4_native_paged_kv_ptr(self.eng)) |pkv| {
             freed += pkv.reclaimEmptyChunks(0);
+        }
+        if (self.streaming_moe) |st| {
+            freed += st.trimToFloor();
         }
         return freed;
     }
@@ -1197,7 +1288,30 @@ pub const Qwen4NativeRunner = struct {
         }
 
         if (is_new_prompt) self.spec.recordPrompt(tokens, out_first_tok) else self.spec.recordTokens(&.{out_first_tok});
+        self.trimStreamingAfterPrefill(run_tokens.len);
         return out_first_tok;
+    }
+
+    fn trimStreamingAfterPrefill(self: *Qwen4NativeRunner, n_tokens: usize) void {
+        if (n_tokens <= 1) return;
+        const st = self.streaming_moe orelse return;
+        const trimmed = st.finishPrefillPhase(n_tokens);
+        const ls = st.lookaheadStats();
+        if (trimmed > 0 or n_tokens >= 16) {
+            std.log.info(
+                "[qwen4_stream] prefill({d} tok) done: la_batches={d} la_recall={d:.1}% la_prec={d:.1}% cache_hits={d} misses={d} ssd={d} MiB trimmed={d} MiB",
+                .{
+                    n_tokens,
+                    ls.prefill_batches,
+                    ls.recallRate() * 100.0,
+                    ls.precisionRate() * 100.0,
+                    ls.cache_hits,
+                    ls.cache_misses,
+                    ls.bytes_read_ssd >> 20,
+                    trimmed >> 20,
+                },
+            );
+        }
     }
 
     /// Zero-MLX speculative decode step using Dual-SAM bypass + AdaptiveDraftController +
@@ -1634,6 +1748,7 @@ pub const Qwen4NativeRunner = struct {
             };
         }
         es.spec.recordPrompt(tokens, out_id);
+        self.trimStreamingAfterPrefill(run_tokens.len);
         return out_id;
     }
 
@@ -1742,6 +1857,7 @@ pub const Qwen4NativeRunner = struct {
             };
         }
         sp.recordPrompt(full_prompt, out_id);
+        self.trimStreamingAfterPrefill(full_prompt.len);
         out_first_token.* = out_id;
         return true;
     }
@@ -1900,6 +2016,7 @@ pub const Qwen4NativeRunner = struct {
             const sp = try self.slotSpec(slot);
             sp.recordPrompt(toks, out_id);
         }
+        self.trimStreamingAfterPrefill(total_S);
     }
 
     /// Multi-slot weight-shared speculative verify + commit + DFlash2 batch step (B in 1..16).

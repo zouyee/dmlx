@@ -120,7 +120,7 @@ pub const LayerMoeWeights = struct {
     }
 };
 
-pub const MAX_TOP_K: usize = streaming_mod.MAX_ACTIVE_EXPERTS;
+pub const MAX_TOP_K: usize = 32;
 
 pub const Dsv4MoeExecutor = struct {
     allocator: std.mem.Allocator,

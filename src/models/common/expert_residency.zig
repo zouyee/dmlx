@@ -48,6 +48,55 @@ pub const ExpertResidencyPlan = struct {
     }
 };
 
+/// Compute a safe, high-hit-rate LRFU expert slab budget (MiB) from host RAM
+/// headroom after accounting for macOS / Metal scratch reserve and resident
+/// non-routed layers.
+/// - 16 GB hosts cap at 4 GiB to stay safely within Apple Silicon wired limits.
+/// - 24 GB hosts cap at 8 GiB (bounded ~11.7 GiB total RSS).
+/// - 32 GB hosts size up to 10 GiB (clears steady working-set cliff).
+/// - 48 GB+ hosts size up to 12 GiB (near-Resident latency at ~5 GiB lower RSS).
+pub fn recommendStreamingCacheMb(
+    total_ram_bytes: u64,
+    non_routed_bytes: u64,
+    routed_expert_bytes: u64,
+    expert_size_bytes: usize,
+) usize {
+    const mib: u64 = 1024 * 1024;
+    const gib: u64 = 1024 * mib;
+    const min_slots_mb: usize = if (expert_size_bytes > 0)
+        ((expert_size_bytes *| 8) +| (1024 * 1024 - 1)) / (1024 * 1024)
+    else
+        512;
+    const floor_mb: usize = @max(@as(usize, 512), min_slots_mb);
+    if (total_ram_bytes == 0) return @max(floor_mb, 1800);
+
+    const total_ram_mb: usize = @intCast(total_ram_bytes / mib);
+    const os_reserve: u64 = @max(6 * gib, (total_ram_bytes * 38) / 100);
+    const used_base: u64 = non_routed_bytes +| os_reserve;
+    const headroom_mb: usize = if (total_ram_bytes > used_base)
+        @intCast((total_ram_bytes - used_base) / mib)
+    else
+        0;
+    const host_cap_mb: usize = if (total_ram_bytes <= 16 * gib)
+        @min(@as(usize, 4096), total_ram_mb / 4)
+    else if (total_ram_bytes <= 24 * gib)
+        8192
+    else if (total_ram_bytes <= 32 * gib)
+        10240
+    else
+        12288;
+
+    var target_mb: usize = if (headroom_mb > 0)
+        @max(floor_mb, @min(headroom_mb, host_cap_mb))
+    else
+        floor_mb;
+    if (routed_expert_bytes > 0) {
+        const routed_mb: usize = @intCast((routed_expert_bytes +| (mib - 1)) / mib);
+        target_mb = @min(target_mb, @max(min_slots_mb, routed_mb));
+    }
+    return target_mb;
+}
+
 /// Resolve unified MoE residency mode and optional LRFU cache budget.
 pub fn resolve(
     total_ram_bytes: u64,
@@ -80,14 +129,16 @@ pub fn resolve(
         // matching Flash-MoE empirical results while protecting 16-24 GB Macs from swap storms.
         if (total_ram_bytes > low_ram_threshold and force_low_mem != true) break :blk_mb 0;
 
-        const total_ram_mb: usize = @intCast(total_ram_bytes / (1024 * 1024));
-        const max_mb: usize = @min(@as(usize, 4096), total_ram_mb / 4);
-        const min_slots_mb: usize = if (expert_size_bytes > 0)
-            ((expert_size_bytes *| 8) +| (1024 * 1024 - 1)) / (1024 * 1024)
+        const non_routed_bytes: u64 = if (model_bytes > routed_expert_bytes)
+            model_bytes - routed_expert_bytes
         else
-            512;
-        const target_mb: usize = @max(@as(usize, 512), @max(min_slots_mb, (total_ram_mb * 15) / 100));
-        break :blk_mb @min(target_mb, max_mb);
+            0;
+        break :blk_mb recommendStreamingCacheMb(
+            total_ram_bytes,
+            non_routed_bytes,
+            routed_expert_bytes,
+            expert_size_bytes,
+        );
     };
 
     return .{
@@ -133,17 +184,29 @@ test "ExpertResidencyPolicy: unified decision across 16GB/24GB/48GB and model si
     try std.testing.expectEqual(ResidencyMode.resident, p_48_ink.mode);
     try std.testing.expect(p_48_ink.pin_routed_experts);
 
-    // 24 GB Mac + Qwen4 19 GB (19 + 6 > 24) -> low_memory_stream, unpin routed experts, auto LRFU.
+    // 24 GB Mac + Qwen4 19 GB (4 GiB non-routed + 15 GiB routed) -> low_memory_stream with up to 8 GiB LRFU.
     const p_24_q4 = resolve(24 * gib, 19 * gib, 15 * gib, expert_sz, 0, true, null);
     try std.testing.expectEqual(ResidencyMode.low_memory_stream, p_24_q4.mode);
     try std.testing.expect(!p_24_q4.pin_routed_experts);
-    try std.testing.expect(p_24_q4.lrfu_cache_mb >= 512 and p_24_q4.lrfu_cache_mb <= 4096);
+    try std.testing.expectEqual(@as(usize, 8192), p_24_q4.lrfu_cache_mb);
 
-    // 16 GB Mac + Inkling-2 14 GB (14 + 4 > 16) -> low_memory_stream, unpin routed experts.
+    // 24 GB Mac + MiniCPM-o 5.5 (~22 GiB: 5 GiB non-routed + 17 GiB routed) -> 8 GiB LRFU.
+    const p_24_mc = resolve(24 * gib, 22 * gib, 17 * gib, 1728 * 1024, 0, true, null);
+    try std.testing.expectEqual(ResidencyMode.low_memory_stream, p_24_mc.mode);
+    try std.testing.expectEqual(@as(usize, 8192), p_24_mc.lrfu_cache_mb);
+
+    // 16 GB Mac + Inkling-2 14 GB (3 GiB non-routed + 11 GiB routed) -> low_memory_stream, capped <= 4 GiB.
     const p_16_ink = resolve(16 * gib, 14 * gib, 11 * gib, expert_sz, 0, true, null);
     try std.testing.expectEqual(ResidencyMode.low_memory_stream, p_16_ink.mode);
     try std.testing.expect(!p_16_ink.pin_routed_experts);
     try std.testing.expect(p_16_ink.lrfu_cache_mb >= 512 and p_16_ink.lrfu_cache_mb <= 4096);
+
+    // 32 GB & 48 GB headroom recommendation for explicit DMLX_STREAMING_MOE=1 without manual cache size.
+    try std.testing.expectEqual(@as(usize, 10240), recommendStreamingCacheMb(32 * gib, 5 * gib, 17 * gib, 1728 * 1024));
+    try std.testing.expectEqual(@as(usize, 12288), recommendStreamingCacheMb(48 * gib, 5 * gib, 17 * gib, 1728 * 1024));
+    try std.testing.expectEqual(@as(usize, 4096), recommendStreamingCacheMb(16 * gib, 5 * gib, 17 * gib, 1728 * 1024));
+    // Never allocates more cache than the model's total routed experts.
+    try std.testing.expectEqual(@as(usize, 2048), recommendStreamingCacheMb(48 * gib, 2 * gib, 2 * gib, 1728 * 1024));
 
     // 48 GB M4 Pro + DeepSeek V4 151 GB -> low_memory_stream (Trust OS default unless explicit budget).
     const p_48_ds = resolve(48 * gib, 151 * gib, 138 * gib, expert_sz, 0, true, null);

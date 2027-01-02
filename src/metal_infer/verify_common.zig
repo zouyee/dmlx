@@ -807,6 +807,7 @@ pub fn releasePrefixedFields(ptr: anytype, comptime prefix: []const u8) void {
         }
     }
     const T = PtrInfo.pointer.child;
+    @setEvalBranchQuota(10000);
     inline for (@typeInfo(T).@"struct".fields) |f| {
         if (comptime std.mem.startsWith(u8, f.name, prefix)) {
             releaseField(&@field(ptr, f.name));

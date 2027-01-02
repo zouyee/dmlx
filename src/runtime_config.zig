@@ -494,9 +494,31 @@ pub fn moeLrfuAutoEnabled() bool {
 }
 
 pub fn moeForceLowMem() ?bool {
-    if (envStr("DMLX_MOE_LOW_MEM") == null) return null;
-    const t = envBoolWithDefault("DMLX_MOE_LOW_MEM", true);
-    const f = envBoolWithDefault("DMLX_MOE_LOW_MEM", false);
+    return envBoolOpt("DMLX_MOE_LOW_MEM");
+}
+
+pub fn streamingMoeEnabled(allow_legacy_q4: bool) ?bool {
+    return envBoolOpt("DMLX_STREAMING_MOE") orelse
+        (if (allow_legacy_q4) envBoolOpt("DMLX_Q4_STREAMING_MOE") else null);
+}
+
+pub fn streamingMoeCacheMb() usize {
+    return envUsize("DMLX_MOE_CACHE_MB") orelse 0;
+}
+
+pub fn streamingMoeLookahead() bool {
+    return envBoolDefaultTrue("DMLX_MOE_LOOKAHEAD");
+}
+
+pub fn streamingMoePackedDir(allow_legacy_q4: bool) ?[]const u8 {
+    return envStr("DMLX_MOE_PACKED_DIR") orelse
+        (if (allow_legacy_q4) envStr("DMLX_Q4_PACKED_DIR") else null);
+}
+
+fn envBoolOpt(name: [*:0]const u8) ?bool {
+    if (envStr(name) == null) return null;
+    const t = envBoolWithDefault(name, true);
+    const f = envBoolWithDefault(name, false);
     return if (t == f) t else null;
 }
 

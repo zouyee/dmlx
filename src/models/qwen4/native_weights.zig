@@ -278,6 +278,15 @@ pub const Qwen4NativeWeights = struct {
         rt: *MetalRuntime,
         model_path: []const u8,
     ) !Qwen4NativeWeights {
+        return loadWithOptions(allocator, rt, model_path, false);
+    }
+
+    pub fn loadWithOptions(
+        allocator: std.mem.Allocator,
+        rt: *MetalRuntime,
+        model_path: []const u8,
+        skip_routed_experts: bool,
+    ) !Qwen4NativeWeights {
         const cfg_path = try std.fs.path.join(allocator, &.{ model_path, "config.json" });
         defer allocator.free(cfg_path);
         const cfg_bytes = try nw.readFileAlloc(allocator, cfg_path);
@@ -393,6 +402,7 @@ pub const Qwen4NativeWeights = struct {
             pool: *FdPool,
             cfg: *const Qwen4Config,
             pfx: []const u8,
+            skip_routed_experts: bool,
             layers: []NativeLayer,
             layer_ready: []bool,
             full_idx_map: *const [64]?usize,
@@ -410,7 +420,7 @@ pub const Qwen4NativeWeights = struct {
                     break :blk_full .{ .full = try loadFullAttn(wctx.allocator, wctx.rt, wctx.idx, wctx.pool, wctx.cfg, wctx.pfx, l_u32, kn_ptr) };
                 } else .{ .linear = try loadGdn(wctx.allocator, wctx.rt, wctx.idx, wctx.pool, wctx.cfg, wctx.pfx, l_u32) };
                 errdefer mixer.deinit(wctx.rt);
-                const moe = try loadMoE(wctx.allocator, wctx.rt, wctx.idx, wctx.pool, wctx.pfx, l_u32);
+                const moe = try loadMoE(wctx.allocator, wctx.rt, wctx.idx, wctx.pool, wctx.pfx, l_u32, wctx.skip_routed_experts);
                 wctx.layers[li] = .{ .attn_hc = attn_hc, .mlp_hc = mlp_hc, .mixer = mixer, .moe = moe };
                 wctx.layer_ready[li] = true;
             }
@@ -423,6 +433,7 @@ pub const Qwen4NativeWeights = struct {
             .pool = &pool,
             .cfg = &cfg,
             .pfx = pfx,
+            .skip_routed_experts = skip_routed_experts,
             .layers = layers,
             .layer_ready = layer_ready,
             .full_idx_map = &full_idx_map,
@@ -668,17 +679,21 @@ fn loadMoE(
     pool: *FdPool,
     pfx: []const u8,
     layer_idx: u32,
+    skip_routed_experts: bool,
 ) !NativeMoE {
     var nb: [288]u8 = undefined;
     var router_w = try loadBuf(rt, idx, pool, try std.fmt.bufPrint(&nb, "{s}model.layers.{d}.mlp.gate.weight", .{ pfx, layer_idx }));
     errdefer rt.freeBuf(&router_w);
 
-    const sw_pfx = try std.fmt.bufPrint(&nb, "{s}model.layers.{d}.mlp.switch_mlp", .{ pfx, layer_idx });
-    var sw_gu = try nw.loadSwitchGateUp(NativeQ4, allocator, rt, idx, pool, sw_pfx, 0, 0, 0);
+    var sw_gu: NativeQ4 = .{};
+    var sw_d: NativeQ4 = .{};
     errdefer sw_gu.deinit(rt);
-
-    var sw_d = try loadQ4(rt, idx, pool, pfx, try std.fmt.bufPrint(&nb, "model.layers.{d}.mlp.switch_mlp.down_proj", .{layer_idx}));
     errdefer sw_d.deinit(rt);
+    if (!skip_routed_experts) {
+        const sw_pfx = try std.fmt.bufPrint(&nb, "{s}model.layers.{d}.mlp.switch_mlp", .{ pfx, layer_idx });
+        sw_gu = try nw.loadSwitchGateUp(NativeQ4, allocator, rt, idx, pool, sw_pfx, 0, 0, 0);
+        sw_d = try loadQ4(rt, idx, pool, pfx, try std.fmt.bufPrint(&nb, "model.layers.{d}.mlp.switch_mlp.down_proj", .{layer_idx}));
+    }
 
     var b0: [256]u8 = undefined;
     var b1: [256]u8 = undefined;

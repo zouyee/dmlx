@@ -21,6 +21,8 @@ const runtime_config = @import("../runtime_config.zig");
 const attn_mod = @import("metal_prefill_attn.zig");
 const lmhead_mod = @import("metal_lmhead.zig");
 const q4_ane_mod = @import("qwen4_ane.zig");
+const memory_mod = @import("../memory.zig");
+const streaming_mod = @import("../models/common/streaming_moe.zig");
 
 const mtl = shim.c_api;
 
@@ -104,6 +106,13 @@ pub const Qwen4ModelDesc = extern struct {
     layers: [*]const Qwen4LayerDesc,
     unpin_routed_experts: i32 = 0,
     capture_qsa_topk: i32 = 0,
+    /// Optional `StreamingMoeExecutor` for bounded-RAM SSD-streamed routed experts
+    /// with LES 2.0 cross-layer prefill & decode lookahead prefetch.
+    streaming_moe: ?*anyopaque = null,
+    streaming_slab_ptr: ?*const anyopaque = null,
+    streaming_slab_bytes: usize = 0,
+    streaming_slot_stride: u32 = 0,
+    streaming_lookahead: i32 = 1,
 };
 
 pub const Qwen4GdnStateView = extern struct {
@@ -534,6 +543,15 @@ const Qwen4EngineImpl = struct {
     p_moe_down_prefill: ?*anyopaque = null,
     p_moe_gu_qmv_prefill: ?*anyopaque = null,
     p_moe_down_qmv_prefill: ?*anyopaque = null,
+    p_router_topk8_counts: ?*anyopaque = null,
+    p_moe_gu_qmv_stream: ?*anyopaque = null,
+    p_moe_down_qmv_stream: ?*anyopaque = null,
+    p_moe_gu_sg8_stream: ?*anyopaque = null,
+    p_moe_down_sg8_stream: ?*anyopaque = null,
+    p_moe_gu_qmv_prefill_stream: ?*anyopaque = null,
+    p_moe_down_qmv_prefill_stream: ?*anyopaque = null,
+    p_moe_gu_prefill_stream: ?*anyopaque = null,
+    p_moe_down_prefill_stream: ?*anyopaque = null,
     p_ple_commit_conv_chain: ?*anyopaque = null,
     p_tree_accept_gpu: ?*anyopaque = null,
     p_kv_compact_gpu: ?*anyopaque = null,
@@ -600,6 +618,13 @@ const Qwen4EngineImpl = struct {
     b_moe_indirect: ?*anyopaque = null,
     b_moe_mid: ?*anyopaque = null,
     b_moe_d_out: ?*anyopaque = null,
+    b_la_router_logits: ?*anyopaque = null,
+    b_la_counts: ?*anyopaque = null,
+    b_stream_slot_map: ?*anyopaque = null,
+    streaming_moe: ?*anyopaque = null,
+    streaming_slot_stride: u32 = 0,
+    streaming_lookahead: bool = true,
+    stream_slab: vc.BufSlice = .{},
     b_sh_gu: ?*anyopaque = null,
     b_sh_mid: ?*anyopaque = null,
     b_sh_out: ?*anyopaque = null,
@@ -713,6 +738,7 @@ const Qwen4EngineImpl = struct {
         for (&self.full_raw_k) |*b| shim.release(b);
         for (&self.qsa_slots) |*qs| qs.deinit();
         vc.releasePrefixedFields(self, "b_");
+        self.stream_slab.deinit();
 
         self.ple.deinit();
         self.final_mixer.deinit();
@@ -1156,6 +1182,15 @@ pub export fn qwen4_native_create(desc_opt: ?*const Qwen4ModelDesc) callconv(.c)
         .{ .field = "p_hc_down_act_post", .kernel = "q4_hc_down_act_post", .required = false },
         .{ .field = "p_moe_gu_qmv_prefill", .kernel = "q4_moe_gu_qmv_prefill" },
         .{ .field = "p_moe_down_qmv_prefill", .kernel = "q4_moe_down_qmv_prefill" },
+        .{ .field = "p_router_topk8_counts", .kernel = "q4_router_topk8_counts", .required = false },
+        .{ .field = "p_moe_gu_qmv_stream", .kernel = "q4_moe_gu_qmv_stream", .required = false },
+        .{ .field = "p_moe_down_qmv_stream", .kernel = "q4_moe_down_qmv_stream", .required = false },
+        .{ .field = "p_moe_gu_sg8_stream", .kernel = "q4_moe_gu_swiglu_sg8_stream", .required = false },
+        .{ .field = "p_moe_down_sg8_stream", .kernel = "q4_moe_down_sg8_stream", .required = false },
+        .{ .field = "p_moe_gu_qmv_prefill_stream", .kernel = "q4_moe_gu_qmv_prefill_stream", .required = false },
+        .{ .field = "p_moe_down_qmv_prefill_stream", .kernel = "q4_moe_down_qmv_prefill_stream", .required = false },
+        .{ .field = "p_moe_gu_prefill_stream", .kernel = "q4_moe_gu_swiglu_prefill_stream", .required = false },
+        .{ .field = "p_moe_down_prefill_stream", .kernel = "q4_moe_down_prefill_stream", .required = false },
         .{ .field = "p_ple_commit_conv_chain", .kernel = "q4_ple_commit_conv_chain" },
         .{ .field = "p_tree_accept_gpu", .kernel = "q4_tree_accept_gpu", .required = false },
         .{ .field = "p_kv_compact_gpu", .kernel = "q4_kv_compact_gpu", .required = false },
@@ -1194,6 +1229,37 @@ pub export fn qwen4_native_create(desc_opt: ?*const Qwen4ModelDesc) callconv(.c)
         e.deinit();
         alloc.destroy(e);
         return null;
+    }
+
+    const is_streaming_moe = (desc.streaming_moe != null);
+    if (is_streaming_moe) {
+        if (desc.streaming_slab_ptr == null or desc.streaming_slab_bytes == 0 or desc.streaming_slot_stride == 0 or
+            e.p_router_topk8_counts == null or
+            e.p_moe_gu_qmv_stream == null or e.p_moe_down_qmv_stream == null or
+            e.p_moe_gu_sg8_stream == null or e.p_moe_down_sg8_stream == null or
+            e.p_moe_gu_qmv_prefill_stream == null or e.p_moe_down_qmv_prefill_stream == null or
+            e.p_moe_gu_prefill_stream == null or e.p_moe_down_prefill_stream == null)
+        {
+            e.deinit();
+            alloc.destroy(e);
+            return null;
+        }
+        e.streaming_moe = desc.streaming_moe;
+        e.streaming_slot_stride = desc.streaming_slot_stride;
+        e.streaming_lookahead = (desc.streaming_lookahead != 0);
+        // Pin streaming DMA slab in MTLResidencySet on >16 GB hosts to eliminate
+        // per-CB page-table attachment overhead across 40-80 command buffers/step.
+        e.stream_slab = vc.wrapPtr(
+            dev,
+            desc.streaming_slab_ptr,
+            desc.streaming_slab_bytes,
+            if (memory_mod.getSystemMemoryBytes() > 16 * 1024 * 1024 * 1024) &rl else null,
+        );
+        if (e.stream_slab.buf == null) {
+            e.deinit();
+            alloc.destroy(e);
+            return null;
+        }
     }
 
     const exp_rl: ?*vc.ResidencyList = if (desc.unpin_routed_experts != 0) null else &rl;
@@ -1250,9 +1316,12 @@ pub export fn qwen4_native_create(desc_opt: ?*const Qwen4ModelDesc) callconv(.c)
             nf += 1;
         }
         lb.router_w_t = vc.wrapPtr(dev, ld.router_w_t.ptr, ld.router_w_t.nbytes, &rl);
+        const routed_ok = if (is_streaming_moe)
+            true
+        else
+            (wrapQ4(dev, &ld.sw_gate_up, &lb.sw_gate_up, exp_rl) and wrapQ4(dev, &ld.sw_down, &lb.sw_down, exp_rl));
         if (lb.router_w_t.buf == null or
-            !wrapQ4(dev, &ld.sw_gate_up, &lb.sw_gate_up, exp_rl) or
-            !wrapQ4(dev, &ld.sw_down, &lb.sw_down, exp_rl) or
+            !routed_ok or
             !wrapQ4(dev, &ld.sh_gate_up, &lb.sh_gate_up, &rl) or
             !wrapQ4(dev, &ld.sh_down, &lb.sh_down, &rl))
         {
@@ -1296,10 +1365,10 @@ pub export fn qwen4_native_create(desc_opt: ?*const Qwen4ModelDesc) callconv(.c)
         .{ .slot = &e.b_qsa_part_ml, .bytes = @as(usize, Q4_MAX_L) * 16 * 8 * 8, .private = true },
         .{ .slot = &e.b_router_logits, .bytes = Q4_MAX_PREFILL * 256 * @sizeOf(f32), .private = true },
         .{ .slot = &e.b_top_w, .bytes = Q4_MAX_PREFILL * 8 * 4, .private = true },
-        .{ .slot = &e.b_u_experts, .bytes = 128 * 4, .private = true },
-        .{ .slot = &e.b_u_masks, .bytes = 128 * 4, .private = true },
+        .{ .slot = &e.b_u_experts, .bytes = 128 * 4, .private = !is_streaming_moe },
+        .{ .slot = &e.b_u_masks, .bytes = 128 * 4, .private = !is_streaming_moe },
         .{ .slot = &e.b_u_slots, .bytes = 128 * 4, .private = true },
-        .{ .slot = &e.b_moe_indirect, .bytes = 12 * 4, .private = true },
+        .{ .slot = &e.b_moe_indirect, .bytes = 12 * 4, .private = !is_streaming_moe },
         .{ .slot = &e.b_sh_gu, .bytes = Q4_MAX_PREFILL * 1056 * 2, .private = true },
         .{ .slot = &e.b_sh_mid, .bytes = Q4_MAX_PREFILL * 512 * 2, .private = true },
         .{ .slot = &e.b_sh_out, .bytes = Q4_MAX_PREFILL * 2048 * 2, .private = true },
@@ -1318,15 +1387,26 @@ pub export fn qwen4_native_create(desc_opt: ?*const Qwen4ModelDesc) callconv(.c)
         .{ .slot = &e.b_gdn_q, .bytes = Q4_MAX_L * 2048 * 4, .private = true },
         .{ .slot = &e.b_pf_gdn_q, .bytes = Q4_MAX_PREFILL * 2048 * 4, .private = true },
         .{ .slot = &e.b_pf_gdn_k, .bytes = Q4_MAX_PREFILL * 2048 * 4, .private = true },
-        .{ .slot = &e.b_pf_work_exp, .bytes = pf_work_cap * 4, .private = true },
+        .{ .slot = &e.b_pf_work_exp, .bytes = pf_work_cap * 4, .private = !is_streaming_moe },
         .{ .slot = &e.b_pf_work_off, .bytes = pf_work_cap * 4, .private = true },
-        .{ .slot = &e.b_pf_work_cnt, .bytes = pf_work_cap * 4, .private = true },
+        .{ .slot = &e.b_pf_work_cnt, .bytes = pf_work_cap * 4, .private = !is_streaming_moe },
         .{ .slot = &e.b_pf_pairs, .bytes = Q4_MAX_PREFILL * 8 * 2, .private = true },
         .{ .slot = &e.b_pf_logits, .bytes = vocab_u * 2 },
     }, &rl)) {
         e.deinit();
         alloc.destroy(e);
         return null;
+    }
+    if (is_streaming_moe) {
+        if (!vc.allocBufs(dev, &.{
+            .{ .slot = &e.b_la_router_logits, .bytes = Q4_MAX_PREFILL * 256 * @sizeOf(f32), .private = true },
+            .{ .slot = &e.b_la_counts, .bytes = 256 * 4, .private = false },
+            .{ .slot = &e.b_stream_slot_map, .bytes = 256 * 4, .private = false },
+        }, &rl)) {
+            e.deinit();
+            alloc.destroy(e);
+            return null;
+        }
     }
     // Disjoint-phase Private scratch aliases (retained so releasePrefixedFields stays safe).
     e.b_pf_gdn_in_all = shim.retain(e.b_moe_d_out);
@@ -2611,8 +2691,352 @@ fn encodeQ4GdnPfChain(
     ce.runTgB(e.p_gdn_out_gate, .{ e.b_gdn_y, e.b_pf_gdn_in_all, lb.gdn_norm_w, e.b_gdn_flat, S_total }, .{ 1, 32, S_total }, .{ 128, 1, 1 });
 }
 
+fn encodeRouterGemm(
+    e: *Qwen4EngineImpl,
+    enc: *anyopaque,
+    ec: *shim.EncoderCache,
+    router_w_t: vc.BufSlice,
+    out_logits: ?*anyopaque,
+    S_mlp: u32,
+    is_prefill: bool,
+) void {
+    // Qwen4 has 256 tightly-spaced experts whose top-8/top-9 router logit gap is
+    // frequently 0.005..0.02 (smaller than 1 BF16 ULP = 0.03125 at |x|~4), so
+    // router logits must stay in FP32 (matching mlx-lm's `gate(x.astype(float32))`).
+    if (is_prefill and S_mlp > 16 and e.p_router_gemm_m32 != null) {
+        vc.CmdEncoder.init(enc, ec).runTg(e.p_router_gemm_m32, .{ e.b_mixed, router_w_t, out_logits, S_mlp }, .{ 32, (S_mlp + 31) >> 5, 1 }, .{ 256, 1, 1 });
+    } else if (S_mlp > 8 and e.p_router_gemm_m16 != null) {
+        vc.CmdEncoder.init(enc, ec).runTg(e.p_router_gemm_m16, .{ e.b_mixed, router_w_t, out_logits, S_mlp }, .{ 16, (S_mlp + 15) >> 4, 1 }, .{ 128, 1, 1 });
+    } else {
+        vc.CmdEncoder.init(enc, ec).runTg(e.p_router_gemm, .{ e.b_mixed, router_w_t, out_logits, S_mlp }, .{ 16, (S_mlp + 7) >> 3, 1 }, .{ 128, 1, 1 });
+    }
+}
+
+fn encodeStreamMoeWave(
+    e: *Qwen4EngineImpl,
+    enc: *anyopaque,
+    ec: *shim.EncoderCache,
+    use_decode_moe: bool,
+    is_prefill: bool,
+    S_mlp: u32,
+) void {
+    const stride = e.streaming_slot_stride;
+    if (use_decode_moe) {
+        const ce1 = vc.CmdEncoder.init(enc, ec);
+        ce1.runIndirect(e.p_moe_gu_qmv_stream, .{ e.b_mixed, e.b_u_experts, e.b_u_masks, e.b_u_slots, e.stream_slab, e.b_stream_slot_map, e.b_moe_mid, e.b_moe_indirect, stride }, e.b_moe_indirect, 24, .{ 128, 1, 1 });
+        ce1.pso(e.p_moe_gu_sg8_stream);
+        ce1.bindFrom(4, .{ e.stream_slab, e.b_stream_slot_map, e.b_moe_mid, stride });
+        mtl.dmlx_mtl_enc_dispatch_indirect(enc, e.b_moe_indirect, 0, 128, 1, 1);
+        ce1.barrier();
+
+        const ce2 = vc.CmdEncoder.init(enc, ec);
+        ce2.runIndirect(e.p_moe_down_qmv_stream, .{ e.b_moe_mid, e.b_u_experts, e.b_u_masks, e.b_u_slots, e.stream_slab, e.b_stream_slot_map, e.b_moe_d_out, e.b_moe_indirect, stride }, e.b_moe_indirect, 36, .{ 128, 1, 1 });
+        ce2.pso(e.p_moe_down_sg8_stream);
+        ce2.bindFrom(4, .{ e.stream_slab, e.b_stream_slot_map, e.b_moe_d_out, stride });
+        mtl.dmlx_mtl_enc_dispatch_indirect(enc, e.b_moe_indirect, 12, 128, 1, 1);
+        ce2.barrier();
+    } else {
+        const mma_work_off: usize = 256 * @sizeOf(u32);
+        const ce1 = vc.CmdEncoder.init(enc, ec);
+        ce1.runIndirect(e.p_moe_gu_qmv_prefill_stream, .{ e.b_mixed, e.b_pf_work_exp, e.b_pf_work_off, e.b_pf_work_cnt, e.b_pf_pairs, e.stream_slab, e.b_stream_slot_map, e.b_moe_mid, stride }, e.b_moe_indirect, 24, .{ 128, 1, 1 });
+        if (!is_prefill or S_mlp > 1) {
+            ce1.pso(e.p_moe_gu_prefill_stream);
+            ce1.bindFrom(1, .{ vc.bo(e.b_pf_work_exp, mma_work_off), vc.bo(e.b_pf_work_off, mma_work_off), vc.bo(e.b_pf_work_cnt, mma_work_off) });
+            mtl.dmlx_mtl_enc_dispatch_indirect(enc, e.b_moe_indirect, 0, 128, 1, 1);
+        }
+        ce1.barrier();
+
+        const ce2 = vc.CmdEncoder.init(enc, ec);
+        ce2.runIndirect(e.p_moe_down_qmv_prefill_stream, .{ e.b_moe_mid, e.b_pf_work_exp, e.b_pf_work_off, e.b_pf_work_cnt, e.b_pf_pairs, e.stream_slab, e.b_stream_slot_map, e.b_moe_d_out, stride }, e.b_moe_indirect, 36, .{ 128, 1, 1 });
+        if (!is_prefill or S_mlp > 1) {
+            ce2.pso(e.p_moe_down_prefill_stream);
+            ce2.bindFrom(1, .{ vc.bo(e.b_pf_work_exp, mma_work_off), vc.bo(e.b_pf_work_off, mma_work_off), vc.bo(e.b_pf_work_cnt, mma_work_off) });
+            mtl.dmlx_mtl_enc_dispatch_indirect(enc, e.b_moe_indirect, 12, 128, 1, 1);
+        }
+        ce2.barrier();
+    }
+}
+
+fn encodeQ4MoeSublayerStreaming(
+    e: *Qwen4EngineImpl,
+    li: i32,
+    cb_p: *?*anyopaque,
+    enc_p: *?*anyopaque,
+    ec: *shim.EncoderCache,
+    lb: *const Q4LayerBufs,
+    cur_h_p: *?*anyopaque,
+    h_ping_p: *usize,
+    next_w: vc.BufSlice,
+    S_mlp: u32,
+    is_prefill: bool,
+    prev_handle: *?streaming_mod.ActiveLayerHandle,
+) i32 {
+    const st: *streaming_mod.StreamingMoeExecutor = @ptrCast(@alignCast(e.streaming_moe.?));
+    const use_decode_moe = (S_mlp <= 8);
+    const has_lookahead = (e.streaming_lookahead and li + 1 < e.num_layers and (is_prefill or S_mlp > 1 or st.cache.free_len > 0));
+
+    // 1. Compute layer `li` router logits and optional LES 2.0 `li+1` lookahead histogram
+    //    inside the current CB, then synchronize so CPU starts SSD `pread` immediately;
+    //    shared expert runs post-router overlapped with NVMe I/O.
+    encodeRouterGemm(e, enc_p.*.?, ec, lb.router_w_t, e.b_router_logits, S_mlp, is_prefill);
+    if (has_lookahead) {
+        const next_lb = &e.layers[@intCast(li + 1)];
+        encodeRouterGemm(e, enc_p.*.?, ec, next_lb.router_w_t, e.b_la_router_logits, S_mlp, is_prefill);
+    }
+    mtl.dmlx_mtl_enc_barrier(enc_p.*);
+    {
+        const ce = vc.CmdEncoder.init(enc_p.*.?, ec);
+        if (use_decode_moe) {
+            ce.runTg(e.p_router_topk8_pack, .{ e.b_router_logits, e.b_top_w, e.b_u_experts, e.b_u_masks, e.b_u_slots, S_mlp, e.b_moe_indirect }, .{ 1, 1, 1 }, .{ 256, 1, 1 });
+        } else {
+            ce.runTg(e.p_router_topk8_pack_prefill, .{ e.b_router_logits, e.b_top_w, e.b_pf_work_exp, e.b_pf_work_off, e.b_pf_work_cnt, e.b_pf_pairs, S_mlp, e.b_moe_indirect, @as(u32, 16) }, .{ 1, 1, 1 }, .{ 256, 1, 1 });
+        }
+        if (has_lookahead) {
+            ce.runTg(e.p_router_topk8_counts, .{ e.b_la_router_logits, e.b_la_counts, S_mlp }, .{ 1, 1, 1 }, .{ 256, 1, 1 });
+        }
+    }
+    mtl.dmlx_mtl_enc_end(enc_p.*);
+    shim.release(enc_p);
+    if (mtl.dmlx_mtl_cmdbuf_commit_and_wait(cb_p.*, "q4_stream_router") != 0) {
+        shim.release(cb_p);
+        return -1;
+    }
+    shim.release(cb_p);
+
+    // Previous layer's pipelined MoE executed on the same serial queue and is now complete;
+    // unpin its LRFU slots before acquiring slots for layer `li`.
+    if (prev_handle.*) |*ph| {
+        st.endLayer(ph);
+        prev_handle.* = null;
+    }
+
+    // 2. Deduplicate active expert IDs with exact token hit weights and rank `li+1` lookahead counts.
+    var active_ids: [256]u32 = undefined;
+    var active_weights: [256]u32 = undefined;
+    var n_active: usize = 0;
+    var exp_slot = [_]u16{0xFFFF} ** 256;
+    const ind = vc.bufConstPtr(u32, e.b_moe_indirect);
+    if (use_decode_moe) {
+        const tot_u = @min(@as(usize, ind[1]) + @as(usize, ind[7]), 128);
+        const u_exp = vc.bufConstPtr(u32, e.b_u_experts);
+        const u_masks = vc.bufConstPtr(u32, e.b_u_masks);
+        for (0..tot_u) |i| {
+            const eid = u_exp[i];
+            if (eid < 256) {
+                const cnt: u32 = @max(@as(u32, @popCount(u_masks[i])), 1);
+                if (exp_slot[eid] == 0xFFFF) {
+                    exp_slot[eid] = @intCast(n_active);
+                    active_ids[n_active] = eid;
+                    active_weights[n_active] = cnt;
+                    n_active += 1;
+                } else {
+                    active_weights[exp_slot[eid]] += cnt;
+                }
+            }
+        }
+    } else {
+        const n_qmv = @min(@as(usize, ind[7]), 256);
+        const n_mma = @min(@as(usize, ind[1]), 256 + Q4_MAX_PREFILL);
+        const w_exp = vc.bufConstPtr(u32, e.b_pf_work_exp);
+        const w_cnt = vc.bufConstPtr(u32, e.b_pf_work_cnt);
+        for (0..n_qmv) |i| {
+            const eid = w_exp[i];
+            if (eid < 256) {
+                const cnt: u32 = @max(w_cnt[i], 1);
+                if (exp_slot[eid] == 0xFFFF) {
+                    exp_slot[eid] = @intCast(n_active);
+                    active_ids[n_active] = eid;
+                    active_weights[n_active] = cnt;
+                    n_active += 1;
+                } else {
+                    active_weights[exp_slot[eid]] += cnt;
+                }
+            }
+        }
+        for (0..n_mma) |i| {
+            const eid = w_exp[256 + i];
+            if (eid < 256) {
+                const cnt: u32 = @max(w_cnt[256 + i], 1);
+                if (exp_slot[eid] == 0xFFFF) {
+                    exp_slot[eid] = @intCast(n_active);
+                    active_ids[n_active] = eid;
+                    active_weights[n_active] = cnt;
+                    n_active += 1;
+                } else {
+                    active_weights[exp_slot[eid]] += cnt;
+                }
+            }
+        }
+    }
+
+    var la_ranked: [256]u32 = undefined;
+    var la_weights: [256]u32 = undefined;
+    var n_la_ranked: usize = 0;
+    if (has_lookahead) {
+        const la_counts = vc.bufConstPtr(u32, e.b_la_counts)[0..256];
+        n_la_ranked = streaming_mod.rankCountsDescendingWeighted(la_counts, &la_ranked, &la_weights);
+    }
+
+    // 3. Execute layer `li` routed experts in waves bounded by cache slot capacity,
+    //    overlapping resident hits + shared expert with SSD misses within each wave
+    //    and overlapping LES 2.0 `li+1` lookahead prefetch across the final wave + next Attn/GDN.
+    const next_h = e.b_h[h_ping_p.*];
+    h_ping_p.* ^= 1;
+    const slot_cap = st.cache.slots.len;
+    if (slot_cap == 0) return -1;
+    const wave_cap: usize = if (n_active <= slot_cap) @max(n_active, 1) else @min(slot_cap, @max(@as(usize, 8), slot_cap / 2));
+    const smap = vc.bufPtr(u32, e.b_stream_slot_map)[0..256];
+    const can_pipeline_next = (li + 1 < e.num_layers);
+
+    const encSh = struct {
+        fn run(eng: *Qwen4EngineImpl, enc_cur: *anyopaque, ec_cur: *shim.EncoderCache, lbuf: *const Q4LayerBufs, s: u32) void {
+            encQmmPrefill(eng, enc_cur, ec_cur, eng.b_mixed, 0, &lbuf.sh_gate_up, eng.b_sh_gu, s);
+            mtl.dmlx_mtl_enc_barrier(enc_cur);
+            vc.CmdEncoder.init(enc_cur, ec_cur).runTgB(eng.p_swiglu_sh, .{ eng.b_sh_gu, eng.b_sh_mid, s }, .{ 2, s, 1 }, .{ 256, 1, 1 });
+            encQmmPrefill(eng, enc_cur, ec_cur, eng.b_sh_mid, 0, &lbuf.sh_down, eng.b_sh_out, s);
+            mtl.dmlx_mtl_enc_barrier(enc_cur);
+        }
+    }.run;
+
+    if (n_active == 0) {
+        if (can_pipeline_next) {
+            cb_p.* = mtl.dmlx_mtl_cmdbuf_create(e.queue, 0) orelse return -1;
+            enc_p.* = mtl.dmlx_mtl_enc_compute(cb_p.*, 1) orelse {
+                shim.release(cb_p);
+                return -1;
+            };
+            ec.reset();
+            encSh(e, enc_p.*.?, ec, lb, S_mlp);
+            vc.CmdEncoder.init(enc_p.*.?, ec).runTgB(e.p_moe_hc_combine_rmsnorm, .{ cur_h_p.*, e.b_moe_d_out, e.b_top_w, e.b_sh_out, e.b_sh_gu, e.b_inj, next_w, next_h, e.b_normed, S_mlp }, .{ 1, 4, S_mlp }, .{ 256, 1, 1 });
+            cur_h_p.* = next_h;
+            return 0;
+        }
+        var cb_comb: ?*anyopaque = mtl.dmlx_mtl_cmdbuf_create(e.queue, 0) orelse return -1;
+        defer shim.release(&cb_comb);
+        var enc_comb: ?*anyopaque = mtl.dmlx_mtl_enc_compute(cb_comb, 1) orelse return -1;
+        var ec_comb = shim.EncoderCache{};
+        encSh(e, enc_comb.?, &ec_comb, lb, S_mlp);
+        vc.CmdEncoder.init(enc_comb.?, &ec_comb).runTgB(e.p_moe_hc_combine_rmsnorm, .{ cur_h_p.*, e.b_moe_d_out, e.b_top_w, e.b_sh_out, e.b_sh_gu, e.b_inj, next_w, next_h, e.b_normed, S_mlp }, .{ 1, 4, S_mlp }, .{ 256, 1, 1 });
+        mtl.dmlx_mtl_enc_end(enc_comb);
+        shim.release(&enc_comb);
+        if (mtl.dmlx_mtl_cmdbuf_commit_and_wait(cb_comb, "q4_stream_empty_comb") != 0) return -1;
+    } else {
+        var sh_encoded = false;
+        var w_off: usize = 0;
+        while (w_off < n_active) {
+            const w_end = @min(w_off + wave_cap, n_active);
+            const is_last_wave = (w_end == n_active);
+            const wave_ids = active_ids[w_off..w_end];
+            const wave_weights = active_weights[w_off..w_end];
+
+            var handle = st.beginLayerWeighted(@intCast(li), wave_ids, wave_weights) catch return -1;
+            var handle_owned = true;
+            defer if (handle_owned) st.endLayer(&handle);
+
+            // Enqueue next-layer lookahead prefetch immediately while active misses run at
+            // higher priority in `ExpertIoPool` so idle threads overlap `li+1` reads seamlessly.
+            if (is_last_wave and has_lookahead and n_la_ranked > 0) {
+                const pf_budget: usize = if (is_prefill)
+                    @min(n_la_ranked, @max(@as(usize, 8), slot_cap / 2))
+                else
+                    @min(n_la_ranked, 32);
+                _ = st.prefetchExpertsWeighted(@intCast(li + 1), la_ranked[0..n_la_ranked], la_weights[0..n_la_ranked], pf_budget, is_prefill);
+            }
+
+            const overlap_res_wave = (handle.plan.resident_count > 0 and handle.plan.missing_count > 0);
+            if (overlap_res_wave) {
+                // Overlap GPU compute on resident hits + shared expert with async SSD pread on misses.
+                @memset(smap, 0xFFFF_FFFF);
+                for (0..handle.plan.resident_count) |ri| {
+                    const epos = handle.plan.resident_expert_pos[ri];
+                    smap[wave_ids[epos]] = @intCast(handle.plan.resident_slots[ri]);
+                }
+                var cb_res: ?*anyopaque = mtl.dmlx_mtl_cmdbuf_create(e.queue, 0) orelse return -1;
+                var enc_res: ?*anyopaque = mtl.dmlx_mtl_enc_compute(cb_res, 1) orelse {
+                    shim.release(&cb_res);
+                    return -1;
+                };
+                var ec_res = shim.EncoderCache{};
+                if (!sh_encoded) {
+                    encSh(e, enc_res.?, &ec_res, lb, S_mlp);
+                    sh_encoded = true;
+                }
+                encodeStreamMoeWave(e, enc_res.?, &ec_res, use_decode_moe, is_prefill, S_mlp);
+                mtl.dmlx_mtl_enc_end(enc_res);
+                shim.release(&enc_res);
+                mtl.dmlx_mtl_cmdbuf_commit(cb_res);
+
+                const wait_res = st.waitMissing(&handle);
+                mtl.dmlx_mtl_cmdbuf_wait(cb_res);
+                const res_err = mtl.dmlx_mtl_cmdbuf_has_error(cb_res);
+                shim.release(&cb_res);
+                if (res_err != 0) return -1;
+                wait_res catch return -1;
+
+                @memset(smap, 0xFFFF_FFFF);
+                for (0..handle.plan.missing_count) |mi| {
+                    smap[handle.plan.missing_expert_ids[mi]] = @intCast(handle.plan.missing_slots[mi]);
+                }
+            } else {
+                st.waitMissing(&handle) catch return -1;
+                @memset(smap, 0xFFFF_FFFF);
+                for (0..handle.plan.total_count) |i| {
+                    smap[wave_ids[i]] = @intCast(handle.plan.slot_for_expert[i]);
+                }
+            }
+
+            // Pipeline layers [0..N-2]'s final wave directly into the next layer's command buffer
+            // (`MoE(L) + HC_Combine(L) + Attn/GDN(L+1) + Router(L+1)`), halving GPU-CPU syncs
+            // while keeping layer N-1 synchronous for `skip_argmax`/`pending_cb` safety.
+            if (is_last_wave and can_pipeline_next and slot_cap >= wave_ids.len + 16) {
+                cb_p.* = mtl.dmlx_mtl_cmdbuf_create(e.queue, 0) orelse return -1;
+                enc_p.* = mtl.dmlx_mtl_enc_compute(cb_p.*, 1) orelse {
+                    shim.release(cb_p);
+                    return -1;
+                };
+                ec.reset();
+                if (!sh_encoded) {
+                    encSh(e, enc_p.*.?, ec, lb, S_mlp);
+                    sh_encoded = true;
+                }
+                encodeStreamMoeWave(e, enc_p.*.?, ec, use_decode_moe, is_prefill, S_mlp);
+                vc.CmdEncoder.init(enc_p.*.?, ec).runTgB(e.p_moe_hc_combine_rmsnorm, .{ cur_h_p.*, e.b_moe_d_out, e.b_top_w, e.b_sh_out, e.b_sh_gu, e.b_inj, next_w, next_h, e.b_normed, S_mlp }, .{ 1, 4, S_mlp }, .{ 256, 1, 1 });
+                cur_h_p.* = next_h;
+                prev_handle.* = handle;
+                handle_owned = false;
+                return 0;
+            }
+
+            var cb_moe: ?*anyopaque = mtl.dmlx_mtl_cmdbuf_create(e.queue, 0) orelse return -1;
+            defer shim.release(&cb_moe);
+            var enc_moe: ?*anyopaque = mtl.dmlx_mtl_enc_compute(cb_moe, 1) orelse return -1;
+            var ec_moe = shim.EncoderCache{};
+            if (!sh_encoded) {
+                encSh(e, enc_moe.?, &ec_moe, lb, S_mlp);
+                sh_encoded = true;
+            }
+            encodeStreamMoeWave(e, enc_moe.?, &ec_moe, use_decode_moe, is_prefill, S_mlp);
+            if (is_last_wave) {
+                vc.CmdEncoder.init(enc_moe.?, &ec_moe).runTgB(e.p_moe_hc_combine_rmsnorm, .{ cur_h_p.*, e.b_moe_d_out, e.b_top_w, e.b_sh_out, e.b_sh_gu, e.b_inj, next_w, next_h, e.b_normed, S_mlp }, .{ 1, 4, S_mlp }, .{ 256, 1, 1 });
+            }
+            mtl.dmlx_mtl_enc_end(enc_moe);
+            shim.release(&enc_moe);
+            if (mtl.dmlx_mtl_cmdbuf_commit_and_wait(cb_moe, "q4_stream_moe") != 0) return -1;
+
+            w_off = w_end;
+        }
+    }
+
+    cur_h_p.* = next_h;
+    cb_p.* = mtl.dmlx_mtl_cmdbuf_create(e.queue, 0) orelse return -1;
+    enc_p.* = mtl.dmlx_mtl_enc_compute(cb_p.*, 1) orelse return -1;
+    ec.reset();
+    return 0;
+}
+
 fn encodeQ4MoeSublayer(
     e: *Qwen4EngineImpl,
+    li: i32,
     cb_p: *?*anyopaque,
     enc_p: *?*anyopaque,
     ec: *shim.EncoderCache,
@@ -2629,7 +3053,12 @@ fn encodeQ4MoeSublayer(
     p_router: *f64,
     p_moe_gu: *f64,
     p_moe_dn: *f64,
+    prev_stream_handle: *?streaming_mod.ActiveLayerHandle,
 ) i32 {
+    if (e.streaming_moe != null) {
+        return encodeQ4MoeSublayerStreaming(e, li, cb_p, enc_p, ec, lb, cur_h_p, h_ping_p, next_w, S_mlp, is_prefill, prev_stream_handle);
+    }
+
     if (layer_ane_sh) {
         mtl.dmlx_mtl_enc_end(enc_p.*);
         shim.release(enc_p);
@@ -2642,16 +3071,7 @@ fn encodeQ4MoeSublayer(
         ec.reset();
     }
 
-    // Qwen4 has 256 tightly-spaced experts whose top-8/top-9 router logit gap is
-    // frequently 0.005..0.02 (smaller than 1 BF16 ULP = 0.03125 at |x|~4), so
-    // router logits must stay in FP32 (matching mlx-lm's `gate(x.astype(float32))`).
-    if (is_prefill and S_mlp > 16 and e.p_router_gemm_m32 != null) {
-        vc.CmdEncoder.init(enc_p.*.?, ec).runTg(e.p_router_gemm_m32, .{ e.b_mixed, lb.router_w_t, e.b_router_logits, S_mlp }, .{ 32, (S_mlp + 31) >> 5, 1 }, .{ 256, 1, 1 });
-    } else if (S_mlp > 8 and e.p_router_gemm_m16 != null) {
-        vc.CmdEncoder.init(enc_p.*.?, ec).runTg(e.p_router_gemm_m16, .{ e.b_mixed, lb.router_w_t, e.b_router_logits, S_mlp }, .{ 16, (S_mlp + 15) >> 4, 1 }, .{ 128, 1, 1 });
-    } else {
-        vc.CmdEncoder.init(enc_p.*.?, ec).runTg(e.p_router_gemm, .{ e.b_mixed, lb.router_w_t, e.b_router_logits, S_mlp }, .{ 16, (S_mlp + 7) >> 3, 1 }, .{ 128, 1, 1 });
-    }
+    encodeRouterGemm(e, enc_p.*.?, ec, lb.router_w_t, e.b_router_logits, S_mlp, is_prefill);
 
     if (!layer_ane_sh) encQmmPrefill(e, enc_p.*.?, ec, e.b_mixed, 0, &lb.sh_gate_up, e.b_sh_gu, S_mlp);
     mtl.dmlx_mtl_enc_barrier(enc_p.*);
@@ -3055,6 +3475,23 @@ fn verifyTreeBatchImpl(
     }
 
     const t0 = vc.nowMs();
+    var prev_stream_handle: ?streaming_mod.ActiveLayerHandle = null;
+    defer if (prev_stream_handle) |*ph| {
+        if (e.streaming_moe) |raw_st| {
+            q4DrainQueue(e);
+            const st: *streaming_mod.StreamingMoeExecutor = @ptrCast(@alignCast(raw_st));
+            st.endLayer(ph);
+        }
+    };
+    var gdn_loop_entered = false;
+    defer if (gdn_loop_entered and e.streaming_moe != null) {
+        for (0..Q4_MAX_SLOTS) |d| {
+            if (def_consumed[d]) {
+                e.deferred_gdn[d].valid = false;
+                e.deferred_gdn[d].flushed_mask = 0;
+            }
+        }
+    };
     var cb: ?*anyopaque = mtl.dmlx_mtl_cmdbuf_create(e.queue, 1) orelse return -1;
     defer shim.release(&cb);
     var enc: ?*anyopaque = mtl.dmlx_mtl_enc_compute(cb, 1) orelse return -1;
@@ -3077,6 +3514,7 @@ fn verifyTreeBatchImpl(
     encodeQ4TileEmbed(e, enc.?, &ec, cur_h, S);
     profStage(e, do_prof, &p_hc, &cb, &enc, &ec);
 
+    gdn_loop_entered = true;
     var li: i32 = e.start_layer;
     while (li < e.num_layers) : (li += 1) {
         const lb = &e.layers[@intCast(li)];
@@ -3310,7 +3748,7 @@ fn verifyTreeBatchImpl(
         profStage(e, do_prof, &p_hc, &cb, &enc, &ec);
 
         const next_w = if (li + 1 < e.num_layers) e.layers[@intCast(li + 1)].attn_hc.hc_norm else e.final_mixer.hc_norm;
-        if (encodeQ4MoeSublayer(e, &cb, &enc, &ec, lb, &cur_h, &h_ping, next_w, S, false, false, 0, 0, do_prof, &p_router, &p_moe_gu, &p_moe_dn) != 0) return -1;
+        if (encodeQ4MoeSublayer(e, li, &cb, &enc, &ec, lb, &cur_h, &h_ping, next_w, S, false, false, 0, 0, do_prof, &p_router, &p_moe_gu, &p_moe_dn, &prev_stream_handle) != 0) return -1;
         profStage(e, do_prof, &p_hc, &cb, &enc, &ec);
     }
 
@@ -3385,6 +3823,7 @@ fn verifyTreeBatchImpl(
     // When `deferred_cb` holds the unsubmitted CB for `sampleLmHeadImpl`, avoid
     // recording CPU-only encoding time (~1-2 ms) as GPU latency.
     out.gpu_ms = if (deferred_cb) 0.0 else (vc.nowMs() - t0);
+    gdn_loop_entered = false;
     for (0..Q4_MAX_SLOTS) |d| {
         if (def_consumed[d]) {
             e.deferred_gdn[d].valid = false;
@@ -4219,6 +4658,14 @@ fn prefillBatchImpl(
     var p_lm: f64 = 0;
 
     const t0 = vc.nowMs();
+    var prev_stream_handle: ?streaming_mod.ActiveLayerHandle = null;
+    defer if (prev_stream_handle) |*ph| {
+        if (e.streaming_moe) |raw_st| {
+            q4DrainQueue(e);
+            const st: *streaming_mod.StreamingMoeExecutor = @ptrCast(@alignCast(raw_st));
+            st.endLayer(ph);
+        }
+    };
     var used_qsa_btopk = [_]i32{0} ** Q4_MAX_FULL;
     var cb: ?*anyopaque = mtl.dmlx_mtl_cmdbuf_create(e.queue, 0) orelse return -1;
     defer shim.release(&cb);
@@ -4235,7 +4682,7 @@ fn prefillBatchImpl(
         e.ane_qkvz != null and e.p_ane_unpack_bf16 != null and q4_ane_mod.qwen4_ane_failed(e.ane_qkvz) == 0);
     const use_ane_out = (single_mode and !do_prof and S >= q4_ane_mod.min_rows and S <= q4_ane_mod.max_rows and
         e.ane_out != null and e.p_ane_unpack_bf16 != null and q4_ane_mod.qwen4_ane_failed(e.ane_out) == 0);
-    const use_ane_sh = (single_mode and !do_prof and S >= q4_ane_mod.min_rows and S <= q4_ane_mod.max_rows and
+    const use_ane_sh = (e.streaming_moe == null and single_mode and !do_prof and S >= q4_ane_mod.min_rows and S <= q4_ane_mod.max_rows and
         e.ane_sh != null and e.p_ane_unpack_bf16 != null and q4_ane_mod.qwen4_ane_sh_failed(e.ane_sh) == 0);
 
     if (use_ane_qkvz and q4_ane_mod.qwen4_ane_prepare(e.ane_qkvz, e.start_layer, e.start_layer & 1, cb) != 0) return failPrefillDrain(e, &ple_pending, &enc, &cb);
@@ -4603,7 +5050,7 @@ fn prefillBatchImpl(
 
         const layer_ane_sh = (!final_last_only and use_ane_sh and q4_ane_mod.qwen4_ane_sh_failed(e.ane_sh) == 0);
         const next_w = if (li + 1 < e.num_layers) e.layers[@intCast(li + 1)].attn_hc.hc_norm else e.final_mixer.hc_norm;
-        if (encodeQ4MoeSublayer(e, &cb, &enc, &ec, lb, &cur_h, &h_ping, next_w, S_mlp, true, layer_ane_sh, ane_nxt, ane_set, do_prof, &p_router, &p_moe_gu, &p_moe_dn) != 0) {
+        if (encodeQ4MoeSublayer(e, li, &cb, &enc, &ec, lb, &cur_h, &h_ping, next_w, S_mlp, true, layer_ane_sh, ane_nxt, ane_set, do_prof, &p_router, &p_moe_gu, &p_moe_dn, &prev_stream_handle) != 0) {
             return failPrefillDrain(e, &ple_pending, &enc, &cb);
         }
     }
@@ -4631,6 +5078,13 @@ fn prefillBatchImpl(
         mtl.dmlx_mtl_enc_end(enc);
         shim.release(&enc);
         if (mtl.dmlx_mtl_cmdbuf_commit_and_wait(cb, "qwen4_prefill") != 0) return -1;
+        if (prev_stream_handle) |*ph| {
+            if (e.streaming_moe) |raw_st| {
+                const st: *streaming_mod.StreamingMoeExecutor = @ptrCast(@alignCast(raw_st));
+                st.endLayer(ph);
+            }
+            prev_stream_handle = null;
+        }
         if (slot_is_paged[0] and nf > 0) {
             const pkv = e.paged_kv.?;
             const ps = slot_paged_id[0];
@@ -4688,6 +5142,13 @@ fn prefillBatchImpl(
         mtl.dmlx_mtl_enc_end(enc);
         shim.release(&enc);
         if (mtl.dmlx_mtl_cmdbuf_commit_and_wait(cb, "qwen4_prefill_batch") != 0) return -1;
+        if (prev_stream_handle) |*ph| {
+            if (e.streaming_moe) |raw_st| {
+                const st: *streaming_mod.StreamingMoeExecutor = @ptrCast(@alignCast(raw_st));
+                st.endLayer(ph);
+            }
+            prev_stream_handle = null;
+        }
         if (use_paged_kv and nf > 0) {
             const pkv = e.paged_kv.?;
             pf_seal_guard.commitAll() catch return -1;
@@ -5763,5 +6224,275 @@ test "Qwen4 Q8_GS32 GPU write, tree/causal SDPA parity vs BF16, and compaction" 
             try std.testing.expectEqualSlices(u8, &exp_v[h][i], vd_pre[didx * 256 ..][0..256]);
             try std.testing.expectEqualSlices(u32, &exp_vm[h][i], vm_pre[didx * 8 ..][0..8]);
         }
+    }
+}
+
+test "q4 streaming MoE kernels match resident kernels bit-exact across decode and prefill" {
+    const dev = mtl.dmlx_mtl_create_default_device() orelse return error.SkipZigTest;
+    defer mtl.dmlx_mtl_release(dev);
+    const queue = mtl.dmlx_mtl_create_queue(dev) orelse return error.MetalAlloc;
+    defer mtl.dmlx_mtl_release(queue);
+    const lib = compileQ4VerifyLib(dev, "q4_stream_parity_test") orelse return error.MetalLibraryCompileFailed;
+    defer mtl.dmlx_mtl_release(lib);
+
+    const p_pack_dec = shim.makePso(dev, lib, "q4_router_topk8_pack", "t") orelse return error.PsoFailed;
+    defer mtl.dmlx_mtl_release(p_pack_dec);
+    const p_pack_pf = shim.makePso(dev, lib, "q4_router_topk8_pack_prefill", "t") orelse return error.PsoFailed;
+    defer mtl.dmlx_mtl_release(p_pack_pf);
+    const p_counts = shim.makePso(dev, lib, "q4_router_topk8_counts", "t") orelse return error.PsoFailed;
+    defer mtl.dmlx_mtl_release(p_counts);
+
+    const p_gu_qmv_dec_res = shim.makePso(dev, lib, "q4_moe_gu_qmv", "t") orelse return error.PsoFailed;
+    defer mtl.dmlx_mtl_release(p_gu_qmv_dec_res);
+    const p_gu_sg8_dec_res = shim.makePso(dev, lib, "q4_moe_gu_swiglu_sg8", "t") orelse return error.PsoFailed;
+    defer mtl.dmlx_mtl_release(p_gu_sg8_dec_res);
+    const p_dn_qmv_dec_res = shim.makePso(dev, lib, "q4_moe_down_qmv", "t") orelse return error.PsoFailed;
+    defer mtl.dmlx_mtl_release(p_dn_qmv_dec_res);
+    const p_dn_sg8_dec_res = shim.makePso(dev, lib, "q4_moe_down_sg8", "t") orelse return error.PsoFailed;
+    defer mtl.dmlx_mtl_release(p_dn_sg8_dec_res);
+
+    const p_gu_qmv_dec_str = shim.makePso(dev, lib, "q4_moe_gu_qmv_stream", "t") orelse return error.PsoFailed;
+    defer mtl.dmlx_mtl_release(p_gu_qmv_dec_str);
+    const p_gu_sg8_dec_str = shim.makePso(dev, lib, "q4_moe_gu_swiglu_sg8_stream", "t") orelse return error.PsoFailed;
+    defer mtl.dmlx_mtl_release(p_gu_sg8_dec_str);
+    const p_dn_qmv_dec_str = shim.makePso(dev, lib, "q4_moe_down_qmv_stream", "t") orelse return error.PsoFailed;
+    defer mtl.dmlx_mtl_release(p_dn_qmv_dec_str);
+    const p_dn_sg8_dec_str = shim.makePso(dev, lib, "q4_moe_down_sg8_stream", "t") orelse return error.PsoFailed;
+    defer mtl.dmlx_mtl_release(p_dn_sg8_dec_str);
+
+    const p_gu_qmv_res = shim.makePso(dev, lib, "q4_moe_gu_qmv_prefill", "t") orelse return error.PsoFailed;
+    defer mtl.dmlx_mtl_release(p_gu_qmv_res);
+    const p_gu_mma_res = shim.makePso(dev, lib, "q4_moe_gu_swiglu_prefill", "t") orelse return error.PsoFailed;
+    defer mtl.dmlx_mtl_release(p_gu_mma_res);
+    const p_dn_qmv_res = shim.makePso(dev, lib, "q4_moe_down_qmv_prefill", "t") orelse return error.PsoFailed;
+    defer mtl.dmlx_mtl_release(p_dn_qmv_res);
+    const p_dn_mma_res = shim.makePso(dev, lib, "q4_moe_down_prefill", "t") orelse return error.PsoFailed;
+    defer mtl.dmlx_mtl_release(p_dn_mma_res);
+
+    const p_gu_qmv_str = shim.makePso(dev, lib, "q4_moe_gu_qmv_prefill_stream", "t") orelse return error.PsoFailed;
+    defer mtl.dmlx_mtl_release(p_gu_qmv_str);
+    const p_gu_mma_str = shim.makePso(dev, lib, "q4_moe_gu_swiglu_prefill_stream", "t") orelse return error.PsoFailed;
+    defer mtl.dmlx_mtl_release(p_gu_mma_str);
+    const p_dn_qmv_str = shim.makePso(dev, lib, "q4_moe_down_qmv_prefill_stream", "t") orelse return error.PsoFailed;
+    defer mtl.dmlx_mtl_release(p_dn_qmv_str);
+    const p_dn_mma_str = shim.makePso(dev, lib, "q4_moe_down_prefill_stream", "t") orelse return error.PsoFailed;
+    defer mtl.dmlx_mtl_release(p_dn_mma_str);
+
+    // 10 active experts out of 256, S=5 tokens so some experts hit QMV (cnt<=2) and others hit MMA/SG8 (cnt>=3).
+    const S: u32 = 5;
+    const n_experts: usize = 10;
+    const layout = streaming_mod.Q4G64ExpertLayout.init(2048, 512, 64);
+
+    const b_x = mtl.dmlx_mtl_alloc_buf(dev, S * 2048 * 2, 0) orelse return error.MetalAlloc;
+    defer mtl.dmlx_mtl_release(b_x);
+    const b_logits = mtl.dmlx_mtl_alloc_buf(dev, S * 256 * @sizeOf(f32), 0) orelse return error.MetalAlloc;
+    defer mtl.dmlx_mtl_release(b_logits);
+    const b_top_w = mtl.dmlx_mtl_alloc_buf(dev, S * 8 * 4, 0) orelse return error.MetalAlloc;
+    defer mtl.dmlx_mtl_release(b_top_w);
+    const b_u_exp = mtl.dmlx_mtl_alloc_buf(dev, 64 * 4, 0) orelse return error.MetalAlloc;
+    defer mtl.dmlx_mtl_release(b_u_exp);
+    const b_u_masks = mtl.dmlx_mtl_alloc_buf(dev, 64 * 4, 0) orelse return error.MetalAlloc;
+    defer mtl.dmlx_mtl_release(b_u_masks);
+    const b_u_slots = mtl.dmlx_mtl_alloc_buf(dev, 64 * 4, 0) orelse return error.MetalAlloc;
+    defer mtl.dmlx_mtl_release(b_u_slots);
+    const b_w_exp = mtl.dmlx_mtl_alloc_buf(dev, 512 * 4, 0) orelse return error.MetalAlloc;
+    defer mtl.dmlx_mtl_release(b_w_exp);
+    const b_w_off = mtl.dmlx_mtl_alloc_buf(dev, 512 * 4, 0) orelse return error.MetalAlloc;
+    defer mtl.dmlx_mtl_release(b_w_off);
+    const b_w_cnt = mtl.dmlx_mtl_alloc_buf(dev, 512 * 4, 0) orelse return error.MetalAlloc;
+    defer mtl.dmlx_mtl_release(b_w_cnt);
+    const b_pairs = mtl.dmlx_mtl_alloc_buf(dev, S * 8 * 2, 0) orelse return error.MetalAlloc;
+    defer mtl.dmlx_mtl_release(b_pairs);
+    const b_ind = mtl.dmlx_mtl_alloc_buf(dev, 12 * 4, 0) orelse return error.MetalAlloc;
+    defer mtl.dmlx_mtl_release(b_ind);
+    const b_counts = mtl.dmlx_mtl_alloc_buf(dev, 256 * 4, 0) orelse return error.MetalAlloc;
+    defer mtl.dmlx_mtl_release(b_counts);
+
+    // Resident weight buffers sized for 10 experts (IDs 0..9 only activated).
+    const b_gu_w = mtl.dmlx_mtl_alloc_buf(dev, n_experts * layout.gu_w_bytes, 0) orelse return error.MetalAlloc;
+    defer mtl.dmlx_mtl_release(b_gu_w);
+    const b_gu_sc = mtl.dmlx_mtl_alloc_buf(dev, n_experts * layout.gu_sc_bytes, 0) orelse return error.MetalAlloc;
+    defer mtl.dmlx_mtl_release(b_gu_sc);
+    const b_gu_bs = mtl.dmlx_mtl_alloc_buf(dev, n_experts * layout.gu_bs_bytes, 0) orelse return error.MetalAlloc;
+    defer mtl.dmlx_mtl_release(b_gu_bs);
+    const b_dn_w = mtl.dmlx_mtl_alloc_buf(dev, n_experts * layout.dn_w_bytes, 0) orelse return error.MetalAlloc;
+    defer mtl.dmlx_mtl_release(b_dn_w);
+    const b_dn_sc = mtl.dmlx_mtl_alloc_buf(dev, n_experts * layout.dn_sc_bytes, 0) orelse return error.MetalAlloc;
+    defer mtl.dmlx_mtl_release(b_dn_sc);
+    const b_dn_bs = mtl.dmlx_mtl_alloc_buf(dev, n_experts * layout.dn_bs_bytes, 0) orelse return error.MetalAlloc;
+    defer mtl.dmlx_mtl_release(b_dn_bs);
+
+    // Contiguous streaming slab with reversed slot mapping (expert e -> slot n_experts-1-e),
+    // plus two disjoint wave slot maps to exercise 0xFFFFFFFF skip in multi-wave tiling.
+    const b_slab = mtl.dmlx_mtl_alloc_buf(dev, n_experts * layout.stride_bytes, 0) orelse return error.MetalAlloc;
+    defer mtl.dmlx_mtl_release(b_slab);
+    const b_smap_all = mtl.dmlx_mtl_alloc_buf(dev, 256 * 4, 0) orelse return error.MetalAlloc;
+    defer mtl.dmlx_mtl_release(b_smap_all);
+    const b_smap_w0 = mtl.dmlx_mtl_alloc_buf(dev, 256 * 4, 0) orelse return error.MetalAlloc;
+    defer mtl.dmlx_mtl_release(b_smap_w0);
+    const b_smap_w1 = mtl.dmlx_mtl_alloc_buf(dev, 256 * 4, 0) orelse return error.MetalAlloc;
+    defer mtl.dmlx_mtl_release(b_smap_w1);
+
+    const b_mid_res = mtl.dmlx_mtl_alloc_buf(dev, S * 8 * 512 * 2, 0) orelse return error.MetalAlloc;
+    defer mtl.dmlx_mtl_release(b_mid_res);
+    const b_out_res = mtl.dmlx_mtl_alloc_buf(dev, S * 8 * 2048 * 2, 0) orelse return error.MetalAlloc;
+    defer mtl.dmlx_mtl_release(b_out_res);
+    const b_mid_str = mtl.dmlx_mtl_alloc_buf(dev, S * 8 * 512 * 2, 0) orelse return error.MetalAlloc;
+    defer mtl.dmlx_mtl_release(b_mid_str);
+    const b_out_str = mtl.dmlx_mtl_alloc_buf(dev, S * 8 * 2048 * 2, 0) orelse return error.MetalAlloc;
+    defer mtl.dmlx_mtl_release(b_out_str);
+
+    const bf16Of = struct {
+        fn f(v: f32) u16 {
+            return @truncate(@as(u32, @bitCast(v)) >> 16);
+        }
+    }.f;
+
+    const xp = vc.bufPtr(u16, b_x);
+    for (0..S * 2048) |i| xp[i] = bf16Of(@as(f32, @floatFromInt(@as(i32, @intCast(i % 19)) - 9)) * 0.05);
+
+    const lp = vc.bufPtr(f32, b_logits);
+    for (0..S * 256) |i| lp[i] = -10.0;
+    // Tokens 0..4 route to experts 0..7 (cnt=5 -> MMA/SG8) except token 4 swaps 6,7 for 8,9 (cnt=1 -> QMV).
+    for (0..S) |s| {
+        const base = s * 256;
+        for (0..6) |e| lp[base + e] = 5.0 - @as(f32, @floatFromInt(e)) * 0.2;
+        if (s < 4) {
+            lp[base + 6] = 3.0;
+            lp[base + 7] = 2.5;
+        } else {
+            lp[base + 8] = 3.0;
+            lp[base + 9] = 2.5;
+        }
+    }
+
+    const gu_w_p = vc.bufBytes(b_gu_w);
+    const gu_sc_p = vc.bufBytes(b_gu_sc);
+    const gu_bs_p = vc.bufBytes(b_gu_bs);
+    const dn_w_p = vc.bufBytes(b_dn_w);
+    const dn_sc_p = vc.bufBytes(b_dn_sc);
+    const dn_bs_p = vc.bufBytes(b_dn_bs);
+    const slab_p = vc.bufBytes(b_slab);
+    const smap_all = vc.bufPtr(u32, b_smap_all);
+    const smap_w0 = vc.bufPtr(u32, b_smap_w0);
+    const smap_w1 = vc.bufPtr(u32, b_smap_w1);
+    @memset(smap_all[0..256], 0xFFFF_FFFF);
+    @memset(smap_w0[0..256], 0xFFFF_FFFF);
+    @memset(smap_w1[0..256], 0xFFFF_FFFF);
+
+    for (0..n_experts) |e| {
+        const slot = n_experts - 1 - e;
+        smap_all[e] = @intCast(slot);
+        if (e < 5) smap_w0[e] = @intCast(slot) else smap_w1[e] = @intCast(slot);
+        const seed: u8 = @intCast((e * 37 + 13) & 0xFF);
+        @memset(gu_w_p[e * layout.gu_w_bytes ..][0..layout.gu_w_bytes], seed);
+        @memset(dn_w_p[e * layout.dn_w_bytes ..][0..layout.dn_w_bytes], seed ^ 0x5A);
+        const sc_bf = bf16Of(0.015 + @as(f32, @floatFromInt(e)) * 0.002);
+        const bs_bf = bf16Of(-0.05 + @as(f32, @floatFromInt(e)) * 0.01);
+        const gsc: [*]u16 = @ptrCast(@alignCast(gu_sc_p + e * layout.gu_sc_bytes));
+        const gbs: [*]u16 = @ptrCast(@alignCast(gu_bs_p + e * layout.gu_bs_bytes));
+        for (0..layout.gu_sc_bytes / 2) |i| {
+            gsc[i] = sc_bf;
+            gbs[i] = bs_bf;
+        }
+        const dsc: [*]u16 = @ptrCast(@alignCast(dn_sc_p + e * layout.dn_sc_bytes));
+        const dbs: [*]u16 = @ptrCast(@alignCast(dn_bs_p + e * layout.dn_bs_bytes));
+        for (0..layout.dn_sc_bytes / 2) |i| {
+            dsc[i] = sc_bf;
+            dbs[i] = bs_bf;
+        }
+
+        const dst = slab_p + slot * layout.stride_bytes;
+        @memcpy(dst[layout.gu_w_off .. layout.gu_w_off + layout.gu_w_bytes], gu_w_p[e * layout.gu_w_bytes ..][0..layout.gu_w_bytes]);
+        @memcpy(dst[layout.gu_sc_off .. layout.gu_sc_off + layout.gu_sc_bytes], gu_sc_p[e * layout.gu_sc_bytes ..][0..layout.gu_sc_bytes]);
+        @memcpy(dst[layout.gu_bs_off .. layout.gu_bs_off + layout.gu_bs_bytes], gu_bs_p[e * layout.gu_bs_bytes ..][0..layout.gu_bs_bytes]);
+        @memcpy(dst[layout.dn_w_off .. layout.dn_w_off + layout.dn_w_bytes], dn_w_p[e * layout.dn_w_bytes ..][0..layout.dn_w_bytes]);
+        @memcpy(dst[layout.dn_sc_off .. layout.dn_sc_off + layout.dn_sc_bytes], dn_sc_p[e * layout.dn_sc_bytes ..][0..layout.dn_sc_bytes]);
+        @memcpy(dst[layout.dn_bs_off .. layout.dn_bs_off + layout.dn_bs_bytes], dn_bs_p[e * layout.dn_bs_bytes ..][0..layout.dn_bs_bytes]);
+    }
+
+    const mma_off: usize = 256 * @sizeOf(u32);
+    const stride_u32: u32 = @intCast(layout.stride_bytes);
+
+    // 1. Prefill path + lookahead counts + 2-wave 0xFFFFFFFF skip parity.
+    {
+        const cb = mtl.dmlx_mtl_cmdbuf_create(queue, 0) orelse return error.MetalAlloc;
+        defer mtl.dmlx_mtl_release(cb);
+        const enc = mtl.dmlx_mtl_enc_compute(cb, 0) orelse return error.MetalAlloc;
+        defer mtl.dmlx_mtl_release(enc);
+        var ec = shim.EncoderCache{};
+        const ce = vc.CmdEncoder.init(enc, &ec);
+
+        ce.runTg(p_pack_pf, .{ b_logits, b_top_w, b_w_exp, b_w_off, b_w_cnt, b_pairs, S, b_ind, @as(u32, 16) }, .{ 1, 1, 1 }, .{ 256, 1, 1 });
+        ce.runTg(p_counts, .{ b_logits, b_counts, S }, .{ 1, 1, 1 }, .{ 256, 1, 1 });
+        ce.barrier();
+
+        ce.runIndirect(p_gu_qmv_res, .{ b_x, b_w_exp, b_w_off, b_w_cnt, b_pairs, b_gu_w, b_gu_sc, b_gu_bs, b_mid_res }, b_ind, 24, .{ 128, 1, 1 });
+        ce.runIndirect(p_gu_mma_res, .{ b_x, vc.bo(b_w_exp, mma_off), vc.bo(b_w_off, mma_off), vc.bo(b_w_cnt, mma_off), b_pairs, b_gu_w, b_gu_sc, b_gu_bs, b_mid_res }, b_ind, 0, .{ 128, 1, 1 });
+        ce.barrier();
+        ce.runIndirect(p_dn_qmv_res, .{ b_mid_res, b_w_exp, b_w_off, b_w_cnt, b_pairs, b_dn_w, b_dn_sc, b_dn_bs, b_out_res }, b_ind, 36, .{ 128, 1, 1 });
+        ce.runIndirect(p_dn_mma_res, .{ b_mid_res, vc.bo(b_w_exp, mma_off), vc.bo(b_w_off, mma_off), vc.bo(b_w_cnt, mma_off), b_pairs, b_dn_w, b_dn_sc, b_dn_bs, b_out_res }, b_ind, 12, .{ 128, 1, 1 });
+        ce.barrier();
+
+        for ([_]?*anyopaque{ b_smap_w0, b_smap_w1 }) |b_smap| {
+            ce.runIndirect(p_gu_qmv_str, .{ b_x, b_w_exp, b_w_off, b_w_cnt, b_pairs, b_slab, b_smap, b_mid_str, stride_u32 }, b_ind, 24, .{ 128, 1, 1 });
+            ce.runIndirect(p_gu_mma_str, .{ b_x, vc.bo(b_w_exp, mma_off), vc.bo(b_w_off, mma_off), vc.bo(b_w_cnt, mma_off), b_pairs, b_slab, b_smap, b_mid_str, stride_u32 }, b_ind, 0, .{ 128, 1, 1 });
+            ce.barrier();
+            ce.runIndirect(p_dn_qmv_str, .{ b_mid_str, b_w_exp, b_w_off, b_w_cnt, b_pairs, b_slab, b_smap, b_out_str, stride_u32 }, b_ind, 36, .{ 128, 1, 1 });
+            ce.runIndirect(p_dn_mma_str, .{ b_mid_str, vc.bo(b_w_exp, mma_off), vc.bo(b_w_off, mma_off), vc.bo(b_w_cnt, mma_off), b_pairs, b_slab, b_smap, b_out_str, stride_u32 }, b_ind, 12, .{ 128, 1, 1 });
+            ce.barrier();
+        }
+
+        mtl.dmlx_mtl_enc_end(enc);
+        try std.testing.expectEqual(@as(c_int, 0), mtl.dmlx_mtl_cmdbuf_commit_and_wait(cb, "q4_stream_pf_parity_t"));
+
+        const cnt_p = vc.bufConstPtr(u32, b_counts);
+        for (0..6) |e| try std.testing.expectEqual(@as(u32, 5), cnt_p[e]);
+        try std.testing.expectEqual(@as(u32, 4), cnt_p[6]);
+        try std.testing.expectEqual(@as(u32, 4), cnt_p[7]);
+        try std.testing.expectEqual(@as(u32, 1), cnt_p[8]);
+        try std.testing.expectEqual(@as(u32, 1), cnt_p[9]);
+        for (10..256) |e| try std.testing.expectEqual(@as(u32, 0), cnt_p[e]);
+
+        try std.testing.expectEqualSlices(u16, vc.bufConstPtr(u16, b_mid_res)[0 .. S * 8 * 512], vc.bufConstPtr(u16, b_mid_str)[0 .. S * 8 * 512]);
+        try std.testing.expectEqualSlices(u16, vc.bufConstPtr(u16, b_out_res)[0 .. S * 8 * 2048], vc.bufConstPtr(u16, b_out_str)[0 .. S * 8 * 2048]);
+    }
+
+    // 2. Decode path (QMV cnt<=2 + SG8 cnt>=3) bit-exact parity.
+    @memset(vc.bufBytes(b_mid_res)[0 .. S * 8 * 512 * 2], 0);
+    @memset(vc.bufBytes(b_out_res)[0 .. S * 8 * 2048 * 2], 0);
+    @memset(vc.bufBytes(b_mid_str)[0 .. S * 8 * 512 * 2], 0);
+    @memset(vc.bufBytes(b_out_str)[0 .. S * 8 * 2048 * 2], 0);
+    {
+        const cb = mtl.dmlx_mtl_cmdbuf_create(queue, 0) orelse return error.MetalAlloc;
+        defer mtl.dmlx_mtl_release(cb);
+        const enc = mtl.dmlx_mtl_enc_compute(cb, 0) orelse return error.MetalAlloc;
+        defer mtl.dmlx_mtl_release(enc);
+        var ec = shim.EncoderCache{};
+        const ce = vc.CmdEncoder.init(enc, &ec);
+
+        ce.runTg(p_pack_dec, .{ b_logits, b_top_w, b_u_exp, b_u_masks, b_u_slots, S, b_ind }, .{ 1, 1, 1 }, .{ 256, 1, 1 });
+        ce.barrier();
+
+        ce.runIndirect(p_gu_qmv_dec_res, .{ b_x, b_u_exp, b_u_masks, b_u_slots, b_gu_w, b_gu_sc, b_gu_bs, b_mid_res, b_ind }, b_ind, 24, .{ 128, 1, 1 });
+        ce.pso(p_gu_sg8_dec_res);
+        mtl.dmlx_mtl_enc_dispatch_indirect(enc, b_ind, 0, 128, 1, 1);
+        ce.barrier();
+        ce.runIndirect(p_dn_qmv_dec_res, .{ b_mid_res, b_u_exp, b_u_masks, b_u_slots, b_dn_w, b_dn_sc, b_dn_bs, b_out_res, b_ind }, b_ind, 36, .{ 128, 1, 1 });
+        ce.pso(p_dn_sg8_dec_res);
+        mtl.dmlx_mtl_enc_dispatch_indirect(enc, b_ind, 12, 128, 1, 1);
+        ce.barrier();
+
+        ce.runIndirect(p_gu_qmv_dec_str, .{ b_x, b_u_exp, b_u_masks, b_u_slots, b_slab, b_smap_all, b_mid_str, b_ind, stride_u32 }, b_ind, 24, .{ 128, 1, 1 });
+        ce.runIndirect(p_gu_sg8_dec_str, .{ b_x, b_u_exp, b_u_masks, b_u_slots, b_slab, b_smap_all, b_mid_str, stride_u32 }, b_ind, 0, .{ 128, 1, 1 });
+        ce.barrier();
+        ce.runIndirect(p_dn_qmv_dec_str, .{ b_mid_str, b_u_exp, b_u_masks, b_u_slots, b_slab, b_smap_all, b_out_str, b_ind, stride_u32 }, b_ind, 36, .{ 128, 1, 1 });
+        ce.runIndirect(p_dn_sg8_dec_str, .{ b_mid_str, b_u_exp, b_u_masks, b_u_slots, b_slab, b_smap_all, b_out_str, stride_u32 }, b_ind, 12, .{ 128, 1, 1 });
+
+        mtl.dmlx_mtl_enc_end(enc);
+        try std.testing.expectEqual(@as(c_int, 0), mtl.dmlx_mtl_cmdbuf_commit_and_wait(cb, "q4_stream_dec_parity_t"));
+
+        try std.testing.expectEqualSlices(u16, vc.bufConstPtr(u16, b_mid_res)[0 .. S * 8 * 512], vc.bufConstPtr(u16, b_mid_str)[0 .. S * 8 * 512]);
+        try std.testing.expectEqualSlices(u16, vc.bufConstPtr(u16, b_out_res)[0 .. S * 8 * 2048], vc.bufConstPtr(u16, b_out_str)[0 .. S * 8 * 2048]);
     }
 }

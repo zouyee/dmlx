@@ -540,7 +540,11 @@ inline float4 q4_gdn_prev_commit(
             if (pj < 0) continue;
             s = q4_gdn_step(s, (uint)pj, h, hk, dv, lane, nullptr, prev_k, prev_v, prev_bg, nullptr, false);
         }
-        srow[lane] = bfloat4(s);
+        // Round through BF16 to match the persisted state so fused commit stays
+        // bit-exact with separate q4_gdn_commit_ssm_bg + q4_gdn_wide_tree.
+        const bfloat4 s_bf = bfloat4(s);
+        srow[lane] = s_bf;
+        s = float4(s_bf);
     }
     return s;
 }
@@ -2533,6 +2537,332 @@ kernel void q4_router_topk8_pack_prefill(
     }
 }
 
+
+// LES 2.0 cross-layer lookahead router histogram: tallies top-8 expert hit counts
+// across all S rows into a 1 KiB shared buffer (`out_counts[256]`) for CPU frequency ranking.
+kernel void q4_router_topk8_counts(
+    const device float* logits [[buffer(0)]],
+    device uint* out_counts [[buffer(1)]],
+    constant uint& S [[buffer(2)]],
+    uint tid [[thread_position_in_threadgroup]])
+{
+    const uint sg = tid >> 5u;
+    const uint lane = tid & 31u;
+    threadgroup atomic_uint tg_acnt[256];
+    atomic_store_explicit(&tg_acnt[tid], 0u, memory_order_relaxed);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint s = sg; s < S; s += 8u) {
+        float vals[8];
+        uint idxs[8];
+        for (uint i = 0u; i < 8u; ++i) {
+            const uint idx = lane + i * 32u;
+            vals[i] = logits[(size_t)s * 256u + idx];
+            idxs[i] = idx;
+        }
+        uint top_i[8];
+        for (uint k = 0u; k < 8u; ++k) {
+            float lmax = -1e38f;
+            uint lpos = 0u;
+            for (uint i = 0u; i < 8u; ++i) {
+                if (vals[i] > lmax) { lmax = vals[i]; lpos = i; }
+            }
+            const float gmax = simd_max(lmax);
+            const uint winner = simd_min((lmax == gmax) ? idxs[lpos] : 0xFFFFFFFFu);
+            top_i[k] = winner;
+            if (idxs[lpos] == winner) vals[lpos] = -1e38f;
+        }
+        if (lane < 8u && top_i[lane] < 256u) {
+            atomic_fetch_add_explicit(&tg_acnt[top_i[lane]], 1u, memory_order_relaxed);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    out_counts[tid] = atomic_load_explicit(&tg_acnt[tid], memory_order_relaxed);
+}
+
+// Contiguous per-expert offsets inside LrfuExpertCache DMA slab (H=2048, I=512, gs=64).
+constant uint Q4_STREAM_GU_W_OFF  = 0u;
+constant uint Q4_STREAM_GU_SC_OFF = 1048576u;
+constant uint Q4_STREAM_GU_BS_OFF = 1114112u;
+constant uint Q4_STREAM_DN_W_OFF  = 1179648u;
+constant uint Q4_STREAM_DN_SC_OFF = 1703936u;
+constant uint Q4_STREAM_DN_BS_OFF = 1736704u;
+
+kernel void q4_moe_gu_qmv_stream(
+    const device bfloat* x [[buffer(0)]], const device uint* u_experts [[buffer(1)]],
+    const device uint* u_masks [[buffer(2)]], const device uint* u_slots [[buffer(3)]],
+    const device uchar* slab [[buffer(4)]], const device uint* slot_map [[buffer(5)]],
+    device bfloat* mid [[buffer(6)]], const device uint* indirect_args [[buffer(7)]],
+    constant uint& slot_stride [[buffer(8)]],
+    uint3 tid3 [[thread_position_in_threadgroup]], uint3 tgid [[threadgroup_position_in_grid]])
+{
+    const uint u = indirect_args[1] + tgid.y;
+    const uint e = u_experts[u];
+    if (e >= 256u) return;
+    const uint slot = slot_map[e];
+    if (slot == 0xFFFFFFFFu) return;
+    const device uchar* base = slab + (size_t)slot * (size_t)slot_stride;
+    const uint m = u_masks[u], sl = u_slots[u];
+    const uint t0 = ctz(m), m2 = m & (m - 1u);
+    const bool has1 = (m2 != 0u);
+    const uint t1 = has1 ? ctz(m2) : t0;
+    const uint os0 = t0 * 8u + ((sl >> (4u * t0)) & 7u), os1 = t1 * 8u + ((sl >> (4u * t1)) & 7u);
+    q4_moe_gu_qmv_impl(
+        x, 0u, t0, t1, has1, os0, os1,
+        base + Q4_STREAM_GU_W_OFF,
+        (const device bfloat*)(base + Q4_STREAM_GU_SC_OFF),
+        (const device bfloat*)(base + Q4_STREAM_GU_BS_OFF),
+        mid, tgid.x, tid3.x >> 5u, tid3.x & 31u);
+}
+
+kernel void q4_moe_down_qmv_stream(
+    const device bfloat* mid [[buffer(0)]], const device uint* u_experts [[buffer(1)]],
+    const device uint* u_masks [[buffer(2)]], const device uint* u_slots [[buffer(3)]],
+    const device uchar* slab [[buffer(4)]], const device uint* slot_map [[buffer(5)]],
+    device bfloat* d_out [[buffer(6)]], const device uint* indirect_args [[buffer(7)]],
+    constant uint& slot_stride [[buffer(8)]],
+    uint3 tid3 [[thread_position_in_threadgroup]], uint3 tgid [[threadgroup_position_in_grid]])
+{
+    const uint u = indirect_args[1] + tgid.y;
+    const uint e = u_experts[u];
+    if (e >= 256u) return;
+    const uint slot = slot_map[e];
+    if (slot == 0xFFFFFFFFu) return;
+    const device uchar* base = slab + (size_t)slot * (size_t)slot_stride;
+    const uint m = u_masks[u], sl = u_slots[u];
+    const uint t0 = ctz(m), m2 = m & (m - 1u);
+    const bool has1 = (m2 != 0u);
+    const uint t1 = has1 ? ctz(m2) : t0;
+    const uint os0 = t0 * 8u + ((sl >> (4u * t0)) & 7u), os1 = t1 * 8u + ((sl >> (4u * t1)) & 7u);
+    q4_moe_down_qmv_impl(
+        mid, 0u, os0, os1, has1,
+        base + Q4_STREAM_DN_W_OFF,
+        (const device bfloat*)(base + Q4_STREAM_DN_SC_OFF),
+        (const device bfloat*)(base + Q4_STREAM_DN_BS_OFF),
+        d_out, tgid.x, tid3.x >> 5u, tid3.x & 31u);
+}
+
+kernel void q4_moe_gu_swiglu_sg8_stream(
+    const device bfloat* x [[buffer(0)]], const device uint* u_experts [[buffer(1)]],
+    const device uint* u_masks [[buffer(2)]], const device uint* u_slots [[buffer(3)]],
+    const device uchar* slab [[buffer(4)]], const device uint* slot_map [[buffer(5)]],
+    device bfloat* mid [[buffer(6)]], constant uint& slot_stride [[buffer(7)]],
+    uint3 tid3 [[thread_position_in_threadgroup]], uint3 tgid [[threadgroup_position_in_grid]])
+{
+    const uint tid = tid3.x, u = tgid.y, e = u_experts[u];
+    if (e >= 256u) return;
+    const uint slot = slot_map[e];
+    if (slot == 0xFFFFFFFFu) return;
+    const device uchar* base = slab + (size_t)slot * (size_t)slot_stride;
+    const device uchar* w_gu = base + Q4_STREAM_GU_W_OFF;
+    const device bfloat* sc_gu = (const device bfloat*)(base + Q4_STREAM_GU_SC_OFF);
+    const device bfloat* bs_gu = (const device bfloat*)(base + Q4_STREAM_GU_BS_OFF);
+    const uint sg = tid >> 5u, lane = tid & 31u;
+    threadgroup uint tg_toks[8], tg_oslots[8], tg_cnt[1];
+    const uint cnt = q4_unpack_mask_slots(u_masks[u], u_slots[u], tid, tg_toks, tg_oslots, tg_cnt);
+    if (cnt == 0u) return;
+    const uint fm = dmlx_mma_fm(lane), fn_ = dmlx_mma_fn(lane);
+    const bool r0 = fn_ < cnt, r1 = (fn_ + 1u) < cnt;
+    const uint kx = (fm >> 1u) * 8u + (fm & 1u) * 4u;
+    const device bfloat* x0 = x + (size_t)tg_toks[min(fn_, cnt - 1u)] * 2048u + kx;
+    const device bfloat* x1 = x + (size_t)tg_toks[min(fn_ + 1u, cnt - 1u)] * 2048u + kx;
+    const long ng0 = (long)tgid.x * 32 + (long)sg * 8 + (long)fm;
+    const long rr[2] = { ng0, ng0 + 512 };
+    float2 out_v[2];
+    q4_bf16_mma_dot_rows<2>(x0, x1, w_gu, sc_gu, bs_gu, rr, 32, fn_, out_v);
+    const size_t n_col = (size_t)ng0;
+    if (r0) mid[(size_t)tg_oslots[fn_] * 512u + n_col] = bfloat(float(bfloat(out_v[0].x / (1.0f + exp(-out_v[0].x)))) * float(bfloat(out_v[1].x)));
+    if (r1) mid[(size_t)tg_oslots[fn_ + 1u] * 512u + n_col] = bfloat(float(bfloat(out_v[0].y / (1.0f + exp(-out_v[0].y)))) * float(bfloat(out_v[1].y)));
+}
+
+kernel void q4_moe_down_sg8_stream(
+    const device bfloat* mid [[buffer(0)]], const device uint* u_experts [[buffer(1)]],
+    const device uint* u_masks [[buffer(2)]], const device uint* u_slots [[buffer(3)]],
+    const device uchar* slab [[buffer(4)]], const device uint* slot_map [[buffer(5)]],
+    device bfloat* d_out [[buffer(6)]], constant uint& slot_stride [[buffer(7)]],
+    uint3 tid3 [[thread_position_in_threadgroup]], uint3 tgid [[threadgroup_position_in_grid]])
+{
+    const uint tid = tid3.x, u = tgid.y, e = u_experts[u];
+    if (e >= 256u) return;
+    const uint slot = slot_map[e];
+    if (slot == 0xFFFFFFFFu) return;
+    const device uchar* base = slab + (size_t)slot * (size_t)slot_stride;
+    const device uchar* w_d = base + Q4_STREAM_DN_W_OFF;
+    const device bfloat* sc_d = (const device bfloat*)(base + Q4_STREAM_DN_SC_OFF);
+    const device bfloat* bs_d = (const device bfloat*)(base + Q4_STREAM_DN_BS_OFF);
+    const uint sg = tid >> 5u, lane = tid & 31u;
+    threadgroup uint tg_oslots[8], tg_cnt[1];
+    const uint cnt = q4_unpack_mask_slots(u_masks[u], u_slots[u], tid, nullptr, tg_oslots, tg_cnt);
+    if (cnt == 0u) return;
+    const uint fm = dmlx_mma_fm(lane), fn_ = dmlx_mma_fn(lane);
+    const bool r0 = fn_ < cnt, r1 = (fn_ + 1u) < cnt;
+    const uint kx = (fm >> 1u) * 8u + (fm & 1u) * 4u;
+    const device bfloat* x0 = mid + (size_t)tg_oslots[min(fn_, cnt - 1u)] * 512u + kx;
+    const device bfloat* x1 = mid + (size_t)tg_oslots[min(fn_ + 1u, cnt - 1u)] * 512u + kx;
+    const long n0 = (long)tgid.x * 64 + (long)sg * 16 + (long)fm;
+    const long rr[2] = { n0, n0 + 8 };
+    float2 out_v[2];
+    q4_bf16_mma_dot_rows<2>(x0, x1, w_d, sc_d, bs_d, rr, 8, fn_, out_v);
+    if (r0) { d_out[(size_t)tg_oslots[fn_] * 2048u + (size_t)n0] = bfloat(out_v[0].x); d_out[(size_t)tg_oslots[fn_] * 2048u + (size_t)(n0 + 8)] = bfloat(out_v[1].x); }
+    if (r1) { d_out[(size_t)tg_oslots[fn_ + 1u] * 2048u + (size_t)n0] = bfloat(out_v[0].y); d_out[(size_t)tg_oslots[fn_ + 1u] * 2048u + (size_t)(n0 + 8)] = bfloat(out_v[1].y); }
+}
+
+kernel void q4_moe_gu_qmv_prefill_stream(
+    const device bfloat* x [[buffer(0)]], const device uint* u_work_exp [[buffer(1)]],
+    const device uint* u_work_off [[buffer(2)]], const device uint* u_work_cnt [[buffer(3)]],
+    const device ushort* u_pairs [[buffer(4)]], const device uchar* slab [[buffer(5)]],
+    const device uint* slot_map [[buffer(6)]], device bfloat* mid [[buffer(7)]],
+    constant uint& slot_stride [[buffer(8)]],
+    uint3 tid3 [[thread_position_in_threadgroup]], uint3 tgid [[threadgroup_position_in_grid]])
+{
+    const uint u = tgid.y, e = u_work_exp[u];
+    if (e >= 256u) return;
+    const uint slot = slot_map[e];
+    if (slot == 0xFFFFFFFFu) return;
+    const device uchar* base = slab + (size_t)slot * (size_t)slot_stride;
+    const uint off = u_work_off[u];
+    const uint os0 = uint(u_pairs[off]);
+    const bool has1 = (u_work_cnt[u] > 1u);
+    const uint os1 = has1 ? uint(u_pairs[off + 1u]) : os0;
+    q4_moe_gu_qmv_impl(
+        x, 0u, os0 >> 3u, os1 >> 3u, has1, os0, os1,
+        base + Q4_STREAM_GU_W_OFF,
+        (const device bfloat*)(base + Q4_STREAM_GU_SC_OFF),
+        (const device bfloat*)(base + Q4_STREAM_GU_BS_OFF),
+        mid, tgid.x, tid3.x >> 5u, tid3.x & 31u);
+}
+
+kernel void q4_moe_down_qmv_prefill_stream(
+    const device bfloat* mid [[buffer(0)]], const device uint* u_work_exp [[buffer(1)]],
+    const device uint* u_work_off [[buffer(2)]], const device uint* u_work_cnt [[buffer(3)]],
+    const device ushort* u_pairs [[buffer(4)]], const device uchar* slab [[buffer(5)]],
+    const device uint* slot_map [[buffer(6)]], device bfloat* d_out [[buffer(7)]],
+    constant uint& slot_stride [[buffer(8)]],
+    uint3 tid3 [[thread_position_in_threadgroup]], uint3 tgid [[threadgroup_position_in_grid]])
+{
+    const uint u = tgid.y, e = u_work_exp[u];
+    if (e >= 256u) return;
+    const uint slot = slot_map[e];
+    if (slot == 0xFFFFFFFFu) return;
+    const device uchar* base = slab + (size_t)slot * (size_t)slot_stride;
+    const uint off = u_work_off[u];
+    const uint os0 = uint(u_pairs[off]);
+    const bool has1 = (u_work_cnt[u] > 1u);
+    const uint os1 = has1 ? uint(u_pairs[off + 1u]) : os0;
+    q4_moe_down_qmv_impl(
+        mid, 0u, os0, os1, has1,
+        base + Q4_STREAM_DN_W_OFF,
+        (const device bfloat*)(base + Q4_STREAM_DN_SC_OFF),
+        (const device bfloat*)(base + Q4_STREAM_DN_BS_OFF),
+        d_out, tgid.x, tid3.x >> 5u, tid3.x & 31u);
+}
+
+kernel void q4_moe_gu_swiglu_prefill_stream(
+    const device bfloat* x [[buffer(0)]], const device uint* u_work_exp [[buffer(1)]],
+    const device uint* u_work_off [[buffer(2)]], const device uint* u_work_cnt [[buffer(3)]],
+    const device ushort* u_pairs [[buffer(4)]], const device uchar* slab [[buffer(5)]],
+    const device uint* slot_map [[buffer(6)]], device bfloat* mid [[buffer(7)]],
+    constant uint& slot_stride [[buffer(8)]],
+    uint3 tid3 [[thread_position_in_threadgroup]], uint3 tgid [[threadgroup_position_in_grid]])
+{
+    const uint tid = tid3.x, u = tgid.y, e = u_work_exp[u], off = u_work_off[u], cnt = min(u_work_cnt[u], 16u);
+    if (cnt == 0u || e >= 256u) return;
+    const uint slot = slot_map[e];
+    if (slot == 0xFFFFFFFFu) return;
+    const device uchar* base = slab + (size_t)slot * (size_t)slot_stride;
+    const device uchar* w_gu = base + Q4_STREAM_GU_W_OFF;
+    const device bfloat* sc_gu = (const device bfloat*)(base + Q4_STREAM_GU_SC_OFF);
+    const device bfloat* bs_gu = (const device bfloat*)(base + Q4_STREAM_GU_BS_OFF);
+
+    const uint sg = tid >> 5u, lane = tid & 31u;
+    threadgroup uint tg_toks[16], tg_oslots[16];
+    if (tid < cnt) { const uint pair = uint(u_pairs[off + tid]); tg_toks[tid] = pair >> 3u; tg_oslots[tid] = pair; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const uint fm = dmlx_mma_fm(lane), fn_ = dmlx_mma_fn(lane);
+    const bool has_b1 = cnt > 8u;
+    const uint kx = (fm >> 1u) * 8u + (fm & 1u) * 4u;
+    const device bfloat* x0 = x + (size_t)tg_toks[min(fn_, cnt - 1u)] * 2048u + kx;
+    const device bfloat* x1 = x + (size_t)tg_toks[min(fn_ + 1u, cnt - 1u)] * 2048u + kx;
+    const device bfloat* x2 = x + (size_t)tg_toks[min(fn_ + 8u, cnt - 1u)] * 2048u + kx;
+    const device bfloat* x3 = x + (size_t)tg_toks[min(fn_ + 9u, cnt - 1u)] * 2048u + kx;
+
+    const long ng0 = (long)tgid.x * 32 + (long)sg * 8 + (long)fm;
+    const long row_g0 = ng0, row_u0 = ng0 + 512;
+    float2 out_g0 = float2(0.0f), out_u0 = float2(0.0f), out_g1 = float2(0.0f), out_u1 = float2(0.0f);
+    for (int g = 0; g < 32; ++g) {
+        dmlx_moe_prefill_mma16_group(
+            x0, x1, x2, x3, w_gu + row_g0 * 1024 + (long)g * 32, w_gu + row_u0 * 1024 + (long)g * 32,
+            float(sc_gu[row_g0 * 32 + g]), float(bs_gu[row_g0 * 32 + g]),
+            float(sc_gu[row_u0 * 32 + g]), float(bs_gu[row_u0 * 32 + g]),
+            g, fn_, has_b1, out_g0, out_u0, out_g1, out_u1);
+    }
+    const size_t n_col = (size_t)ng0;
+    const uint rows[4] = { fn_, fn_ + 1u, fn_ + 8u, fn_ + 9u };
+    const float gs[4] = { out_g0.x, out_g0.y, out_g1.x, out_g1.y };
+    const float us[4] = { out_u0.x, out_u0.y, out_u1.x, out_u1.y };
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        if (rows[i] < cnt) {
+            const bfloat ga = bfloat(gs[i] / (1.0f + exp(-gs[i])));
+            mid[(size_t)tg_oslots[rows[i]] * 512u + n_col] = bfloat(float(ga) * float(bfloat(us[i])));
+        }
+    }
+}
+
+kernel void q4_moe_down_prefill_stream(
+    const device bfloat* mid [[buffer(0)]], const device uint* u_work_exp [[buffer(1)]],
+    const device uint* u_work_off [[buffer(2)]], const device uint* u_work_cnt [[buffer(3)]],
+    const device ushort* u_pairs [[buffer(4)]], const device uchar* slab [[buffer(5)]],
+    const device uint* slot_map [[buffer(6)]], device bfloat* d_out [[buffer(7)]],
+    constant uint& slot_stride [[buffer(8)]],
+    uint3 tid3 [[thread_position_in_threadgroup]], uint3 tgid [[threadgroup_position_in_grid]])
+{
+    const uint tid = tid3.x, u = tgid.y, e = u_work_exp[u], off = u_work_off[u], cnt = min(u_work_cnt[u], 16u);
+    if (cnt == 0u || e >= 256u) return;
+    const uint slot = slot_map[e];
+    if (slot == 0xFFFFFFFFu) return;
+    const device uchar* base = slab + (size_t)slot * (size_t)slot_stride;
+    const device uchar* w_d = base + Q4_STREAM_DN_W_OFF;
+    const device bfloat* sc_d = (const device bfloat*)(base + Q4_STREAM_DN_SC_OFF);
+    const device bfloat* bs_d = (const device bfloat*)(base + Q4_STREAM_DN_BS_OFF);
+
+    const uint sg = tid >> 5u, lane = tid & 31u;
+    threadgroup uint tg_oslots[16];
+    if (tid < cnt) tg_oslots[tid] = uint(u_pairs[off + tid]);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const uint fm = dmlx_mma_fm(lane), fn_ = dmlx_mma_fn(lane);
+    const bool has_b1 = cnt > 8u;
+    const uint kx = (fm >> 1u) * 8u + (fm & 1u) * 4u;
+    const device bfloat* x0 = mid + (size_t)tg_oslots[min(fn_, cnt - 1u)] * 512u + kx;
+    const device bfloat* x1 = mid + (size_t)tg_oslots[min(fn_ + 1u, cnt - 1u)] * 512u + kx;
+    const device bfloat* x2 = mid + (size_t)tg_oslots[min(fn_ + 8u, cnt - 1u)] * 512u + kx;
+    const device bfloat* x3 = mid + (size_t)tg_oslots[min(fn_ + 9u, cnt - 1u)] * 512u + kx;
+
+    const long nbase = (long)tgid.x * 64 + (long)sg * 16;
+    const long r0_row = nbase + (long)fm;
+    float2 out0 = float2(0.0f), out1 = float2(0.0f), out2 = float2(0.0f), out3 = float2(0.0f);
+    for (int g = 0; g < 8; ++g) {
+        const device uchar* w0 = w_d + r0_row * 256 + (long)g * 32;
+        dmlx_moe_prefill_mma16_group(
+            x0, x1, x2, x3, w0, w0 + 8 * 256,
+            float(sc_d[(r0_row + 0) * 8 + g]), float(bs_d[(r0_row + 0) * 8 + g]),
+            float(sc_d[(r0_row + 8) * 8 + g]), float(bs_d[(r0_row + 8) * 8 + g]),
+            g, fn_, has_b1, out0, out1, out2, out3);
+    }
+    const size_t n0 = (size_t)(nbase + (long)fm);
+    const uint rows[4] = { fn_, fn_ + 1u, fn_ + 8u, fn_ + 9u };
+    const float v0[4] = { out0.x, out0.y, out2.x, out2.y };
+    const float v1[4] = { out1.x, out1.y, out3.x, out3.y };
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        if (rows[i] < cnt) {
+            d_out[(size_t)tg_oslots[rows[i]] * 2048u + n0] = bfloat(v0[i]);
+            d_out[(size_t)tg_oslots[rows[i]] * 2048u + n0 + 8u] = bfloat(v1[i]);
+        }
+    }
+}
 
 kernel void q4_swiglu_split_sh(
     const device bfloat* gu [[buffer(0)]],

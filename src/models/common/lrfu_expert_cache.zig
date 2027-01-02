@@ -43,18 +43,24 @@ pub const ExpertKey = struct {
     expert_id: u32,
 };
 
+const NOT_IN_HEAP: usize = std.math.maxInt(usize);
+
 pub const Slot = struct {
     data: []u8,
     aligned_len: usize,
     key: ?ExpertKey = null,
     score: f64 = 0.0,
     last_step: u64 = 0,
+    /// Exact step-invariant log-space LRFU rank `ln(score) - last_step * ln(decay)`.
+    rank_key: f64 = -std.math.inf(f64),
+    /// Position in `unpinned_heap` when occupied and unpinned; `NOT_IN_HEAP` otherwise.
+    heap_pos: usize = NOT_IN_HEAP,
     pinned: bool = false,
     ready: bool = false,
     resident_pages: bool = false,
 };
 
-pub const MAX_ACTIVE_EXPERTS: usize = 32;
+pub const MAX_ACTIVE_EXPERTS: usize = 256;
 
 /// Partition plan for a single MoE layer's active experts.
 /// Enables Resident/Missing same-layer compute-I/O overlap:
@@ -106,9 +112,14 @@ pub const LrfuExpertCache = struct {
     slab: []u8,
     slots: []Slot,
     map: std.AutoHashMap(ExpertKey, usize),
+    free_stack: []usize,
+    free_len: usize = 0,
+    unpinned_heap: []usize,
+    heap_len: usize = 0,
     expert_size: usize,
     aligned_len: usize,
     decay_factor: f64,
+    ln_decay: f64,
     floor_slots: usize,
     step_counter: u64 = 0,
     hits: u64 = 0,
@@ -155,24 +166,39 @@ pub const LrfuExpertCache = struct {
         errdefer map.deinit();
         try map.ensureTotalCapacity(@intCast(n_slots));
 
+        const free_stack = try allocator.alloc(usize, n_slots);
+        errdefer allocator.free(free_stack);
+        for (0..n_slots) |i| free_stack[i] = n_slots - 1 - i;
+
+        const unpinned_heap = try allocator.alloc(usize, n_slots);
+        errdefer allocator.free(unpinned_heap);
+
         const decay_factor: f64 = if (cfg.half_life_steps > 0.0 and std.math.isFinite(cfg.half_life_steps))
             std.math.pow(f64, 0.5, 1.0 / cfg.half_life_steps)
         else
             1.0;
+        const ln_decay: f64 = if (decay_factor < 1.0) @log(decay_factor) else 0.0;
 
         return .{
             .allocator = allocator,
             .slab = slab,
             .slots = slots,
             .map = map,
+            .free_stack = free_stack,
+            .free_len = n_slots,
+            .unpinned_heap = unpinned_heap,
+            .heap_len = 0,
             .expert_size = expert_size,
             .aligned_len = aligned_len,
             .decay_factor = decay_factor,
+            .ln_decay = ln_decay,
             .floor_slots = @min(cfg.floor_slots, n_slots),
         };
     }
 
     pub fn deinit(self: *LrfuExpertCache) void {
+        self.allocator.free(self.unpinned_heap);
+        self.allocator.free(self.free_stack);
         self.map.deinit();
         std.c.free(@ptrCast(self.slab.ptr));
         self.allocator.free(self.slots);
@@ -186,6 +212,21 @@ pub const LrfuExpertCache = struct {
     /// (need async SSD pread), pinning all slots used by this layer so they
     /// cannot be evicted mid-layer.
     pub fn partitionAndPin(self: *LrfuExpertCache, layer_idx: usize, expert_ids: []const u32) !LayerIoPlan {
+        return self.partitionAndPinWeighted(layer_idx, expert_ids, null);
+    }
+
+    /// Frequency-weighted, scan-resistant variant of `partitionAndPin`.
+    /// When `weights` provides per-expert token hit counts:
+    /// - Hits gain `1 + log2(tok_cnt)` so core multi-token experts outrank 1-token tails.
+    /// - During broad prefill bursts (`expert_ids.len > 16`), 1-token demand misses enter
+    ///   at probationary score `0.5` so transient bursts recycle at the heap floor instead
+    ///   of triggering cyclic eviction waves across the recurring working set.
+    pub fn partitionAndPinWeighted(
+        self: *LrfuExpertCache,
+        layer_idx: usize,
+        expert_ids: []const u32,
+        weights: ?[]const u32,
+    ) !LayerIoPlan {
         if (expert_ids.len > MAX_ACTIVE_EXPERTS) return error.TooManyActiveExperts;
         if (expert_ids.len > self.slots.len) return error.CacheSmallerThanActiveSet;
 
@@ -210,9 +251,15 @@ pub const LrfuExpertCache = struct {
                 const slot = &self.slots[slot_idx];
                 if (slot.ready) {
                     is_hit[i] = true;
-                    slot.pinned = true;
-                    slot.score = decayedScore(slot.score, step - slot.last_step, self.decay_factor) + 1.0;
+                    if (!slot.pinned) {
+                        self.heapRemove(slot_idx);
+                        slot.pinned = true;
+                    }
+                    const tok_cnt: u32 = if (weights) |ws| (if (i < ws.len) @max(ws[i], 1) else 1) else 1;
+                    const hit_gain: f64 = if (tok_cnt <= 1) 1.0 else 1.0 + @log2(@as(f64, @floatFromInt(tok_cnt)));
+                    slot.score = decayedScoreLn(slot.score, step - slot.last_step, self.ln_decay) + hit_gain;
                     slot.last_step = step;
+                    slot.rank_key = computeRankKey(slot.score, step, self.ln_decay);
 
                     plan.slot_for_expert[i] = slot_idx;
                     plan.resident_expert_pos[plan.resident_count] = i;
@@ -224,6 +271,7 @@ pub const LrfuExpertCache = struct {
         }
 
         // Pass 2: assign/evict unpinned victim slots for missing experts.
+        const is_prefill_burst = (weights != null and expert_ids.len > 16);
         for (expert_ids, 0..) |eid, i| {
             if (is_hit[i]) continue;
             const new_key = ExpertKey{ .layer_idx = @intCast(layer_idx), .expert_id = eid };
@@ -241,7 +289,7 @@ pub const LrfuExpertCache = struct {
                 plan.slot_for_expert[i] = existing_slot;
                 continue;
             }
-            const slot_idx = self.selectVictimSlot(step) orelse return error.NoUnpinnedSlot;
+            const slot_idx = self.popVictimSlot() orelse return error.NoUnpinnedSlot;
             const slot = &self.slots[slot_idx];
 
             if (slot.key) |old_key| {
@@ -251,12 +299,26 @@ pub const LrfuExpertCache = struct {
                 self.evictions += 1;
             }
 
-            try self.map.put(new_key, slot_idx);
+            self.map.put(new_key, slot_idx) catch |err| {
+                slot.pinned = false;
+                slot.score = 0.0;
+                slot.rank_key = -std.math.inf(f64);
+                self.pushFree(slot_idx);
+                return err;
+            };
+            const tok_cnt: u32 = if (weights) |ws| (if (i < ws.len) @max(ws[i], 1) else 1) else 1;
+            const init_score: f64 = if (is_prefill_burst and tok_cnt <= 1)
+                0.5
+            else if (tok_cnt <= 1)
+                1.0
+            else
+                1.0 + 0.5 * @log2(@as(f64, @floatFromInt(tok_cnt)));
             slot.key = new_key;
             slot.pinned = true;
             slot.ready = false;
-            slot.score = 1.0;
+            slot.score = init_score;
             slot.last_step = step;
+            slot.rank_key = computeRankKey(init_score, step, self.ln_decay);
 
             plan.slot_for_expert[i] = slot_idx;
             plan.missing_expert_pos[plan.missing_count] = i;
@@ -284,6 +346,7 @@ pub const LrfuExpertCache = struct {
                 slot.key = null;
                 slot.ready = false;
                 slot.score = 0.0;
+                slot.rank_key = -std.math.inf(f64);
             }
         }
     }
@@ -291,10 +354,10 @@ pub const LrfuExpertCache = struct {
     /// Release pins acquired by `partitionAndPin`. Must be called after layer finishes.
     pub fn unpinPlan(self: *LrfuExpertCache, plan: *const LayerIoPlan) void {
         for (0..plan.resident_count) |i| {
-            self.slots[plan.resident_slots[i]].pinned = false;
+            self.unpinSlot(plan.resident_slots[i]);
         }
         for (0..plan.missing_count) |i| {
-            self.slots[plan.missing_slots[i]].pinned = false;
+            self.unpinSlot(plan.missing_slots[i]);
         }
     }
 
@@ -306,44 +369,61 @@ pub const LrfuExpertCache = struct {
         return self.slots[slot_idx].data;
     }
 
+    /// Return the resident slot index if `(layer_idx, expert_id)` is currently
+    /// cached and ready, without mutating LRFU statistics or pin flags.
+    pub fn expertSlotIfReady(self: *const LrfuExpertCache, layer_idx: usize, expert_id: u32) ?usize {
+        const key = ExpertKey{ .layer_idx = @intCast(layer_idx), .expert_id = expert_id };
+        const idx = self.map.get(key) orelse return null;
+        return if (self.slots[idx].ready) idx else null;
+    }
+
+    /// Number of slots currently unpinned and available for victim selection or prefetch.
+    pub fn freeUnpinnedSlots(self: *const LrfuExpertCache) usize {
+        return self.free_len + self.heap_len;
+    }
+
     /// Release physical pages (`MADV_DONTNEED`) for unpinned cold slots beyond the
     /// top `keep_hot_slots` hottest entries. Intended for Prefill -> Decode phase
     /// transitions on 16-24 GB Macs to keep RSS bounded while retaining hot experts.
     pub fn trimPhasePages(self: *LrfuExpertCache, keep_hot_slots: usize) usize {
-        const step = self.step_counter;
-        const Candidate = struct { idx: usize, score: f64 };
+        const Candidate = struct { idx: usize, rank_key: f64 };
         var candidates = self.allocator.alloc(Candidate, self.slots.len) catch return 0;
         defer self.allocator.free(candidates);
 
         var n_cand: usize = 0;
         for (self.slots, 0..) |slot, idx| {
             if (slot.pinned or !slot.resident_pages) continue;
-            const s = if (slot.key != null) decayedScore(slot.score, step - slot.last_step, self.decay_factor) else 0.0;
-            candidates[n_cand] = .{ .idx = idx, .score = s };
+            const rk = if (slot.key != null) slot.rank_key else -std.math.inf(f64);
+            candidates[n_cand] = .{ .idx = idx, .rank_key = rk };
             n_cand += 1;
         }
 
         if (n_cand <= keep_hot_slots) return 0;
 
-        // Sort descending by LRFU score so the coldest slots sit at [keep_hot_slots..n_cand].
+        // Sort descending by step-invariant log-space LRFU rank so coldest slots sit at [keep_hot_slots..n_cand].
         std.mem.sort(Candidate, candidates[0..n_cand], {}, struct {
             fn lessThan(_: void, a: Candidate, b: Candidate) bool {
-                return a.score > b.score;
+                if (a.rank_key != b.rank_key) return a.rank_key > b.rank_key;
+                return a.idx < b.idx;
             }
         }.lessThan);
 
         var reclaimed: usize = 0;
         for (candidates[keep_hot_slots..n_cand]) |cand| {
             const slot = &self.slots[cand.idx];
+            const was_occupied = (slot.key != null);
             if (slot.key) |k| {
+                self.heapRemove(cand.idx);
                 _ = self.map.remove(k);
                 slot.key = null;
             }
             slot.ready = false;
             slot.score = 0.0;
+            slot.rank_key = -std.math.inf(f64);
             slot.resident_pages = false;
             _ = madvise(@ptrCast(slot.data.ptr), slot.aligned_len, MADV_DONTNEED_DARWIN);
             reclaimed += slot.aligned_len;
+            if (was_occupied) self.pushFree(cand.idx);
         }
         self.trimmed_bytes += reclaimed;
         return reclaimed;
@@ -355,15 +435,41 @@ pub const LrfuExpertCache = struct {
         return self.trimPhasePages(self.floor_slots);
     }
 
-    /// Non-disruptive draft-guided prefetch planning: reserves unpinned cold/empty
-    /// slots for predicted next-layer experts so callers can issue async `pread`
-    /// while GPU compute runs on the current layer. Already-resident experts are
-    /// skipped and active-layer pinned slots are never evicted.
-    pub fn planPrefetch(self: *LrfuExpertCache, layer_idx: usize, predicted_ids: []const u32) PrefetchPlan {
+    /// Non-disruptive lookahead prefetch planning: reserves up to `max_new_slots`
+    /// unpinned cold/empty slots for predicted next-layer experts (in caller's
+    /// priority order) so callers can issue async `pread` while GPU compute runs
+    /// on the current layer. Already-resident experts are skipped and active-layer
+    /// pinned slots are never evicted.
+    pub fn planPrefetchBounded(
+        self: *LrfuExpertCache,
+        layer_idx: usize,
+        predicted_ids: []const u32,
+        max_new_slots: usize,
+    ) PrefetchPlan {
+        return self.planPrefetchBoundedWeighted(layer_idx, predicted_ids, null, max_new_slots);
+    }
+
+    /// Confidence-guarded lookahead prefetch planning. When the cache has free slots,
+    /// all predicted experts warm empty slots aggressively; once full (`free_len == 0`),
+    /// speculative eviction is gated by the victim's current decayed LRFU score so
+    /// low-confidence 1-token lookahead guesses never displace hot working-set experts.
+    pub fn planPrefetchBoundedWeighted(
+        self: *LrfuExpertCache,
+        layer_idx: usize,
+        predicted_ids: []const u32,
+        pred_weights: ?[]const u32,
+        max_new_slots: usize,
+    ) PrefetchPlan {
         var plan = PrefetchPlan{ .layer_idx = @intCast(layer_idx) };
+        if (max_new_slots == 0) return plan;
         const step = self.step_counter;
         const limit = @min(predicted_ids.len, MAX_ACTIVE_EXPERTS);
+        const cap = @min(max_new_slots, MAX_ACTIVE_EXPERTS);
+        const ln_065: f64 = @log(@as(f64, 0.65));
+        const ln_135: f64 = @log(@as(f64, 1.35));
+        const ln_300: f64 = @log(@as(f64, 3.0));
         for (0..limit) |i| {
+            if (plan.count >= cap) break;
             const eid = predicted_ids[i];
             const key = ExpertKey{ .layer_idx = @intCast(layer_idx), .expert_id = eid };
             if (self.map.get(key) != null) continue;
@@ -376,20 +482,47 @@ pub const LrfuExpertCache = struct {
                 }
             }
             if (dup) continue;
-            const victim = self.selectVictimSlot(step) orelse break;
+            const p_cnt: u32 = if (pred_weights) |pw| (if (i < pw.len) @max(pw[i], 1) else 1) else 1;
+            if (self.free_len == 0) {
+                if (self.heap_len == 0) break;
+                if (pred_weights != null) {
+                    const top_slot = &self.slots[self.unpinned_heap[0]];
+                    // Only protect victims touched within the active forward sweep (<=64 layer steps).
+                    // Stale slots from earlier turns/requests remain unconditionally evictable so
+                    // roomy caches (10-12 GiB) keep full async prefetch coverage without demand stalls.
+                    const victim_age = step -| top_slot.last_step;
+                    if (victim_age <= 64) {
+                        const ln_victim = top_slot.rank_key + @as(f64, @floatFromInt(step)) * self.ln_decay;
+                        const max_evict_ln: f64 = if (p_cnt <= 1)
+                            ln_065
+                        else if (p_cnt <= 3)
+                            ln_135
+                        else
+                            ln_300;
+                        if (ln_victim > max_evict_ln) continue;
+                    }
+                }
+            }
+            const victim = self.popVictimSlot() orelse break;
             const slot = &self.slots[victim];
             if (slot.key) |old_k| {
                 _ = self.map.remove(old_k);
+                slot.ready = false;
                 self.evictions += 1;
             }
+            const pf_score: f64 = if (pred_weights != null and p_cnt >= 4) 0.75 else 0.5;
             slot.key = key;
             slot.pinned = true;
             slot.ready = false;
-            slot.score = 0.5;
+            slot.score = pf_score;
             slot.last_step = step;
+            slot.rank_key = computeRankKey(pf_score, step, self.ln_decay);
             self.map.put(key, victim) catch {
                 slot.key = null;
                 slot.pinned = false;
+                slot.score = 0.0;
+                slot.rank_key = -std.math.inf(f64);
+                self.pushFree(victim);
                 break;
             };
             plan.expert_ids[plan.count] = eid;
@@ -400,20 +533,30 @@ pub const LrfuExpertCache = struct {
         return plan;
     }
 
+    pub fn planPrefetch(self: *LrfuExpertCache, layer_idx: usize, predicted_ids: []const u32) PrefetchPlan {
+        return self.planPrefetchBounded(layer_idx, predicted_ids, MAX_ACTIVE_EXPERTS);
+    }
+
     pub fn completePrefetch(self: *LrfuExpertCache, plan: *const PrefetchPlan, ok: bool) void {
         for (0..plan.count) |i| {
-            const slot = &self.slots[plan.slots[i]];
+            const slot_idx = plan.slots[i];
+            const slot = &self.slots[slot_idx];
+            if (!slot.pinned) continue;
             if (ok) {
                 slot.ready = true;
                 slot.resident_pages = true;
                 self.prefetches += 1;
+                slot.pinned = false;
+                self.heapPush(slot_idx);
             } else {
                 if (slot.key) |k| _ = self.map.remove(k);
                 slot.key = null;
                 slot.ready = false;
                 slot.score = 0.0;
+                slot.rank_key = -std.math.inf(f64);
+                slot.pinned = false;
+                self.pushFree(slot_idx);
             }
-            slot.pinned = false;
         }
     }
 
@@ -437,28 +580,110 @@ pub const LrfuExpertCache = struct {
         };
     }
 
-    fn selectVictimSlot(self: *const LrfuExpertCache, step: u64) ?usize {
-        // Prefer an empty unpinned slot first.
-        for (self.slots, 0..) |slot, idx| {
-            if (!slot.pinned and slot.key == null) return idx;
+    inline fn pushFree(self: *LrfuExpertCache, idx: usize) void {
+        self.free_stack[self.free_len] = idx;
+        self.free_len += 1;
+    }
+
+    inline fn unpinSlot(self: *LrfuExpertCache, idx: usize) void {
+        const slot = &self.slots[idx];
+        if (!slot.pinned) return;
+        slot.pinned = false;
+        if (slot.key != null) {
+            self.heapPush(idx);
+        } else {
+            self.pushFree(idx);
         }
-        var best_idx: ?usize = null;
-        var best_score: f64 = std.math.inf(f64);
-        for (self.slots, 0..) |slot, idx| {
-            if (slot.pinned) continue;
-            const s = decayedScore(slot.score, step - slot.last_step, self.decay_factor);
-            if (s < best_score) {
-                best_score = s;
-                best_idx = idx;
+    }
+
+    inline fn heapLess(self: *const LrfuExpertCache, a_idx: usize, b_idx: usize) bool {
+        const ka = self.slots[a_idx].rank_key;
+        const kb = self.slots[b_idx].rank_key;
+        return ka < kb or (ka == kb and a_idx < b_idx);
+    }
+
+    inline fn heapSiftUp(self: *LrfuExpertCache, start_pos: usize) void {
+        var pos = start_pos;
+        const idx = self.unpinned_heap[pos];
+        while (pos > 0) {
+            const parent = (pos - 1) >> 1;
+            const p_idx = self.unpinned_heap[parent];
+            if (!self.heapLess(idx, p_idx)) break;
+            self.unpinned_heap[pos] = p_idx;
+            self.slots[p_idx].heap_pos = pos;
+            pos = parent;
+        }
+        self.unpinned_heap[pos] = idx;
+        self.slots[idx].heap_pos = pos;
+    }
+
+    inline fn heapSiftDown(self: *LrfuExpertCache, start_pos: usize) void {
+        var pos = start_pos;
+        const idx = self.unpinned_heap[pos];
+        const len = self.heap_len;
+        while (true) {
+            const left = (pos << 1) + 1;
+            if (left >= len) break;
+            const right = left + 1;
+            var smallest = left;
+            if (right < len and self.heapLess(self.unpinned_heap[right], self.unpinned_heap[left])) {
+                smallest = right;
             }
+            const s_idx = self.unpinned_heap[smallest];
+            if (!self.heapLess(s_idx, idx)) break;
+            self.unpinned_heap[pos] = s_idx;
+            self.slots[s_idx].heap_pos = pos;
+            pos = smallest;
         }
-        return best_idx;
+        self.unpinned_heap[pos] = idx;
+        self.slots[idx].heap_pos = pos;
+    }
+
+    fn heapPush(self: *LrfuExpertCache, idx: usize) void {
+        const pos = self.heap_len;
+        self.unpinned_heap[pos] = idx;
+        self.slots[idx].heap_pos = pos;
+        self.heap_len = pos + 1;
+        self.heapSiftUp(pos);
+    }
+
+    fn heapRemove(self: *LrfuExpertCache, idx: usize) void {
+        const pos = self.slots[idx].heap_pos;
+        if (pos == NOT_IN_HEAP) return;
+        self.slots[idx].heap_pos = NOT_IN_HEAP;
+        self.heap_len -= 1;
+        if (pos == self.heap_len) return;
+        const moved = self.unpinned_heap[self.heap_len];
+        self.unpinned_heap[pos] = moved;
+        self.slots[moved].heap_pos = pos;
+        if (pos > 0 and self.heapLess(moved, self.unpinned_heap[(pos - 1) >> 1])) {
+            self.heapSiftUp(pos);
+        } else {
+            self.heapSiftDown(pos);
+        }
+    }
+
+    fn popVictimSlot(self: *LrfuExpertCache) ?usize {
+        if (self.free_len > 0) {
+            self.free_len -= 1;
+            return self.free_stack[self.free_len];
+        }
+        if (self.heap_len == 0) return null;
+        const victim = self.unpinned_heap[0];
+        self.heapRemove(victim);
+        return victim;
     }
 };
 
-inline fn decayedScore(score: f64, delta_steps: u64, decay_factor: f64) f64 {
-    if (delta_steps == 0 or score == 0.0 or decay_factor == 1.0) return score;
-    return score * std.math.pow(f64, decay_factor, @floatFromInt(delta_steps));
+inline fn decayedScoreLn(score: f64, delta_steps: u64, ln_decay: f64) f64 {
+    if (delta_steps == 0 or score == 0.0 or ln_decay == 0.0) return score;
+    const exponent = @as(f64, @floatFromInt(delta_steps)) * ln_decay;
+    return if (exponent < -700.0) 0.0 else score * @exp(exponent);
+}
+
+inline fn computeRankKey(score: f64, last_step: u64, ln_decay: f64) f64 {
+    if (score <= 0.0) return -std.math.inf(f64);
+    return @log(score) - @as(f64, @floatFromInt(last_step)) * ln_decay;
 }
 
 // ── Integration Tests ──
@@ -561,4 +786,105 @@ test "LrfuExpertCache half-life=64 decay and elastic trimToFloor protect hot dec
     try std.testing.expectEqual(@as(usize, 3 * 16384), reclaimed);
     try std.testing.expectEqual(@as(usize, 1), cache.stats().occupied_slots);
     try std.testing.expect(cache.map.get(.{ .layer_idx = 0, .expert_id = 10 }) != null);
+}
+
+test "LrfuExpertCache indexed min-heap preserves exact LRFU invariants under cyclic multi-layer sweeps and prefetch noise" {
+    const alloc = std.testing.allocator;
+    const n_layers: usize = 40;
+    const working_per_layer: usize = 4; // 160 total recurring working-set experts
+    const n_slots: usize = 176; // 160 working set + 16 slack for prefetch noise
+    var cache = try LrfuExpertCache.initWithConfig(alloc, .{
+        .n_slots = n_slots,
+        .expert_size = 16384,
+        .half_life_steps = @as(f64, @floatFromInt(n_layers)) * 16.0,
+    });
+    defer cache.deinit();
+
+    const ws_ids = [_]u32{ 1, 2, 3, 4 };
+    // Warm recurring working set across 2 full 40-layer passes (with duplicate IDs tested too).
+    for (0..2) |_| {
+        for (0..n_layers) |li| {
+            var p = try cache.partitionAndPin(li, &[_]u32{ 1, 2, 3, 4, 2 });
+            cache.completeMissing(&p, true);
+            cache.unpinPlan(&p);
+        }
+    }
+    try std.testing.expectEqual(@as(usize, n_slots), cache.freeUnpinnedSlots());
+
+    // Pass 3-5: inject 3 false-positive prefetches per layer; recurring working set must achieve 100% hits!
+    const hits_before = cache.hits;
+    const misses_before = cache.misses;
+    for (0..3) |iter| {
+        for (0..n_layers) |li| {
+            const base_fp: u32 = @intCast(50 + iter * 10 + (li % 7));
+            const pf = cache.planPrefetchBounded((li + 1) % n_layers, &.{ 1, 2, base_fp, base_fp + 1, base_fp + 2 }, 8);
+            cache.completePrefetch(&pf, true);
+
+            var p = try cache.partitionAndPin(li, &ws_ids);
+            try std.testing.expectEqual(@as(usize, working_per_layer), p.resident_count);
+            try std.testing.expectEqual(@as(usize, 0), p.missing_count);
+            cache.completeMissing(&p, true);
+            cache.unpinPlan(&p);
+        }
+    }
+    try std.testing.expectEqual(misses_before, cache.misses);
+    try std.testing.expectEqual(hits_before + 3 * n_layers * working_per_layer, cache.hits);
+    try std.testing.expectEqual(@as(usize, n_slots), cache.freeUnpinnedSlots());
+}
+
+test "LrfuExpertCache frequency-weighted scan resistance retains core working set when total active set exceeds cache" {
+    const alloc = std.testing.allocator;
+    const n_layers: usize = 20;
+    // 10 core experts/layer (200 total) + 10 rotating 1-token tail experts/layer (200 transient)
+    // in a 220-slot cache (< 20 * 20 = 400 active experts per full pass!).
+    const n_slots: usize = 220;
+    var cache = try LrfuExpertCache.initWithConfig(alloc, .{
+        .n_slots = n_slots,
+        .expert_size = 16384,
+        .half_life_steps = @as(f64, @floatFromInt(n_layers)) * 16.0,
+    });
+    defer cache.deinit();
+
+    var ids: [20]u32 = undefined;
+    var wts: [20]u32 = undefined;
+    for (0..10) |k| {
+        ids[k] = @intCast(k);
+        wts[k] = 8; // Core multi-token experts
+    }
+
+    // Pass 0 warms the 200 core experts alongside transient 1-token tails.
+    for (0..n_layers) |li| {
+        for (0..10) |k| {
+            ids[10 + k] = @intCast(50 + k);
+            wts[10 + k] = 1;
+        }
+        var p = try cache.partitionAndPinWeighted(li, &ids, &wts);
+        cache.completeMissing(&p, true);
+        cache.unpinPlan(&p);
+    }
+
+    // Passes 1..4 rotate completely unseen 1-token tail experts AND inject noisy 1-token prefetches;
+    // all 200 core experts must remain 100% resident with zero evictions.
+    for (1..5) |pass| {
+        for (0..n_layers) |li| {
+            var pf_ids: [8]u32 = undefined;
+            var pf_wts: [8]u32 = .{ 1, 1, 1, 1, 1, 1, 1, 1 };
+            for (0..8) |k| pf_ids[k] = @intCast(150 + pass * 10 + k);
+            const pf = cache.planPrefetchBoundedWeighted((li + 1) % n_layers, &pf_ids, &pf_wts, 8);
+            cache.completePrefetch(&pf, true);
+
+            for (0..10) |k| {
+                ids[10 + k] = @intCast(60 + pass * 15 + k);
+                wts[10 + k] = 1;
+            }
+            var p = try cache.partitionAndPinWeighted(li, &ids, &wts);
+            // Every core expert [0..10) must be a resident hit.
+            for (0..10) |k| {
+                try std.testing.expect(cache.expertSlotIfReady(li, @intCast(k)) != null);
+            }
+            try std.testing.expect(p.resident_count >= 10);
+            cache.completeMissing(&p, true);
+            cache.unpinPlan(&p);
+        }
+    }
 }
