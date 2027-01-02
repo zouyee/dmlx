@@ -669,17 +669,12 @@ pub const KvPipelines = struct {
             if (mma_pso != null) {
                 pso = mma_pso;
                 const q_blocks: u32 = @intCast(@divTrunc(n_tokens + 7, 8));
-                if (head_dim == 512) {
-                    const heads_per_tg: i32 = @min(gqa, 4);
-                    const head_groups: i32 = @divTrunc(gqa + 3, 4);
-                    grid = .{ @intCast(n_kv_heads * head_groups), q_blocks, @intCast(n_splits) };
-                    tg = .{ @intCast(heads_per_tg * 64), 1, 1 };
-                } else {
-                    const sg_per_tg: i32 = @min(gqa, 8);
-                    const sg_groups: i32 = @divTrunc(gqa + 7, 8);
-                    grid = .{ @intCast(n_kv_heads * sg_groups), q_blocks, @intCast(n_splits) };
-                    tg = .{ @intCast(sg_per_tg * 32), 1, 1 };
-                }
+                const sd: i32 = if (head_dim == 512) 4 else if (head_dim == 256) 2 else 1;
+                const max_h: i32 = @divExact(8, sd);
+                const heads_per_tg: i32 = @min(gqa, max_h);
+                const head_groups: i32 = @divTrunc(gqa + max_h - 1, max_h);
+                grid = .{ @intCast(n_kv_heads * head_groups), q_blocks, @intCast(n_splits) };
+                tg = .{ @intCast(heads_per_tg * sd * 32), 1, 1 };
             } else {
                 const same_kv = (layer.k_data == layer.v_data) and (layer.format == .bf16 or layer.k_meta == layer.v_meta);
                 pso = switch (layer.format) {

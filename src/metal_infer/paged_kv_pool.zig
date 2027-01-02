@@ -3763,7 +3763,7 @@ pub const PagedKvStore = struct {
         const heads_per_tg_le256: u32 = @min(gqa, 8);
         const max_splits_cap: u32 = @min(@as(u32, 16), (PagedKvScratch.SDPA_TILE_S * 8) / @max(S, 1));
         const target_splits: u32 = if (is_split_d)
-            (if (n_iter_blocks < 256) @as(u32, 4) else @as(u32, 8))
+            (if (n_iter_blocks < 256) @as(u32, 4) else if (S <= 8 and n_iter_blocks >= 512) @as(u32, 16) else @as(u32, 8))
         else if (S <= 16 and n_iter_blocks >= 256)
             16
         else
@@ -3800,13 +3800,13 @@ pub const PagedKvStore = struct {
         else
             vc.bo(row_parent, 0);
 
-        const split_heads_per_tg: u32 = @min(gqa, 4);
+        const split_heads_per_tg: u32 = @min(gqa, 2);
         const grid: [3]u32 = if (is_split_d)
-            .{ self.geom.n_kv_heads * ((gqa + 3) / 4), s_blocks8, n_splits }
+            .{ self.geom.n_kv_heads * ((gqa + 1) / 2), s_blocks8, n_splits }
         else
             .{ self.geom.n_kv_heads * ((gqa + 7) / 8), s_blocks8, n_splits };
         const tg: [3]u32 = if (is_split_d)
-            .{ split_heads_per_tg * 64, 1, 1 }
+            .{ split_heads_per_tg * 128, 1, 1 }
         else
             .{ heads_per_tg_le256 * 32, 1, 1 };
 

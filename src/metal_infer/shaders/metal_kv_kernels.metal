@@ -832,21 +832,24 @@ kernel void dmlx_kv_tree_sdpa_split_mma_tpl(
     uint sg                                [[simdgroup_index_in_threadgroup]],
     uint lane                              [[thread_index_in_simdgroup]])
 {
-    constexpr bool SPLIT_D = (HD == 512u);
+    constexpr uint SD = (HD == 512u) ? 4u : ((HD == 256u) ? 2u : 1u);
+    constexpr bool SPLIT_D = (SD > 1u);
+    constexpr bool SEPARATE_V = (HD <= 256u);
     constexpr uint BK = 16u;
-    constexpr uint DF_SLICE = SPLIT_D ? 32u : (HD >> 3u);
+    constexpr uint D_SLICE = HD / SD;
+    constexpr uint DF_SLICE = D_SLICE >> 3u;
     constexpr uint KT = 2u;
     constexpr uint LDK = HD + 8u;
     constexpr uint V4_PER_ROW = HD >> 2u;
-    constexpr uint V4_SHIFT = (HD == 128u) ? 5u : (SPLIT_D ? 7u : 6u);
+    constexpr uint V4_SHIFT = (HD == 128u) ? 5u : ((HD == 512u) ? 7u : 6u);
     constexpr uint TOTAL_V4 = BK * V4_PER_ROW;
     constexpr uint GROUPS_PER_ROW = HD >> 5u;
-    constexpr uint MAX_H_TG = SPLIT_D ? 4u : 8u;
+    constexpr uint MAX_H_TG = 8u / SD;
 
     const uint gqa = uint(p.n_heads / p.n_kv_heads);
     const uint heads_per_tg = min(gqa, MAX_H_TG);
     const uint head_groups = (gqa + MAX_H_TG - 1u) / MAX_H_TG;
-    const uint nt = heads_per_tg * (SPLIT_D ? 2u : 1u) * 32u;
+    const uint nt = heads_per_tg * SD * 32u;
 
     const uint kvh = tgid.x / head_groups;
     const uint grp = tgid.x % head_groups;
@@ -854,9 +857,9 @@ kernel void dmlx_kv_tree_sdpa_split_mma_tpl(
     const uint sp = tgid.z;
     if (kvh >= uint(p.n_kv_heads) || int(row0) >= p.L || int(sp) >= p.n_splits) return;
 
-    const uint local_h = SPLIT_D ? (sg >> 1u) : sg;
-    const uint sg_half = SPLIT_D ? (sg & 1u) : 0u;
-    const uint d_off = sg_half * 256u;
+    const uint local_h = sg / SD;
+    const uint sg_d = sg % SD;
+    const uint d_off = sg_d * D_SLICE;
     const uint h = kvh * gqa + grp * heads_per_tg + local_h;
     const bool head_ok = (h < (kvh + 1u) * gqa) && (int(h) < p.n_heads);
     const uint h_clamped = min(h, uint(p.n_heads - 1));
@@ -876,13 +879,8 @@ kernel void dmlx_kv_tree_sdpa_split_mma_tpl(
     const int s_begin = tg_k_begin + int(sp) * chunk;
     const int s_end = min(tg_k_end, s_begin + chunk);
 
+    // Stream Q inline from L1 (0 q_reg regs) with DF_SLICE=16 across all HD to avoid Apple GPU register spills.
     device const float *qrow = q_buf + ((size_t)r_clamped * (size_t)p.n_heads + (size_t)h_clamped) * HD + d_off + fn;
-    bfloat2 q_reg[DF_SLICE];
-    #pragma clang loop unroll(full)
-    for (uint d = 0u; d < DF_SLICE; ++d) {
-        q_reg[d] = row_ok ? bfloat2(bfloat(qrow[d * 8u]), bfloat(qrow[d * 8u + 1u])) : bfloat2(bfloat(0.0f));
-    }
-
     simdgroup_matrix<float, 8, 8> of[DF_SLICE];
     #pragma clang loop unroll(full)
     for (uint d = 0u; d < DF_SLICE; ++d) of[d] = simdgroup_matrix<float, 8, 8>(0.0f);
@@ -890,8 +888,8 @@ kernel void dmlx_kv_tree_sdpa_split_mma_tpl(
     float l = 0.0f;
 
     threadgroup bfloat ks[BK * LDK];
-    threadgroup bfloat vs[SPLIT_D ? 1u : (BK * LDK)];
-    threadgroup float2 s_red[SPLIT_D ? 4u : 1u][2][2][32];
+    threadgroup bfloat vs[SEPARATE_V ? (BK * LDK) : 1u];
+    threadgroup float2 s_red[SPLIT_D ? MAX_H_TG : 1u][SD][2][32];
 
     const bool k_eq_v = (k_data_raw == v_data_raw) && (p.kv_fmt == 0 || k_meta == v_meta);
     const size_t head_slot_base = (size_t)kvh * (size_t)p.kv_cap;
@@ -914,42 +912,57 @@ kernel void dmlx_kv_tree_sdpa_split_mma_tpl(
                 const size_t el = sidx * HD + (size_t)c4;
                 if (p.kv_fmt == 0) {
                     kv4 = *((device const bfloat4 *)(k_bf16 + el));
-                    if (!SPLIT_D && !k_eq_v) vv4 = *((device const bfloat4 *)(v_bf16 + el));
+                    if (SEPARATE_V && !k_eq_v) vv4 = *((device const bfloat4 *)(v_bf16 + el));
                 } else {
                     const size_t sb = sidx * GROUPS_PER_ROW + (size_t)(c4 >> 5u);
                     const bfloat2 ksb = k_meta[sb];
                     const uchar4 kq = *((device const uchar4 *)(k_q8 + el));
-                    const float ks_s = float(ksb.x), ks_b = float(ksb.y);
-                    kv4 = bfloat4(bfloat(float(kq[0])*ks_s+ks_b), bfloat(float(kq[1])*ks_s+ks_b),
-                                  bfloat(float(kq[2])*ks_s+ks_b), bfloat(float(kq[3])*ks_s+ks_b));
-                    if (!SPLIT_D && !k_eq_v) {
+                    kv4 = bfloat4(float4(kq) * float(ksb.x) + float(ksb.y));
+                    if (SEPARATE_V && !k_eq_v) {
                         const bfloat2 vsb = v_meta[sb];
                         const uchar4 vq = *((device const uchar4 *)(v_q8 + el));
-                        const float vs_s = float(vsb.x), vs_b = float(vsb.y);
-                        vv4 = bfloat4(bfloat(float(vq[0])*vs_s+vs_b), bfloat(float(vq[1])*vs_s+vs_b),
-                                      bfloat(float(vq[2])*vs_s+vs_b), bfloat(float(vq[3])*vs_s+vs_b));
+                        vv4 = bfloat4(float4(vq) * float(vsb.x) + float(vsb.y));
                     }
                 }
             }
             *((threadgroup bfloat4 *)(ks + r * LDK + c4)) = kv4;
-            if (!SPLIT_D && !k_eq_v) *((threadgroup bfloat4 *)(vs + r * LDK + c4)) = vv4;
+            if (SEPARATE_V && !k_eq_v) *((threadgroup bfloat4 *)(vs + r * LDK + c4)) = vv4;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
         simdgroup_matrix<float, 8, 8> sf[KT];
-        dmlx_mma_qk_8x8<KT, DF_SLICE, LDK>(q_reg, ks + d_off, sf);
+        #pragma clang loop unroll(full)
+        for (uint t = 0u; t < KT; ++t) sf[t] = simdgroup_matrix<float, 8, 8>(0.0f);
+        #pragma clang loop unroll(full)
+        for (uint d = 0u; d < DF_SLICE; ++d) {
+            simdgroup_matrix<bfloat, 8, 8> mq;
+            mq.thread_elements()[0] = row_ok ? bfloat(qrow[d * 8u]) : bfloat(0.0f);
+            mq.thread_elements()[1] = row_ok ? bfloat(qrow[d * 8u + 1u]) : bfloat(0.0f);
+            #pragma clang loop unroll(full)
+            for (uint t = 0u; t < KT; ++t) {
+                simdgroup_matrix<bfloat, 8, 8> mk;
+                simdgroup_load(mk, ks + t * 8u * LDK + d_off + d * 8u, LDK, ulong2(0, 0), true);
+                simdgroup_multiply_accumulate(sf[t], mq, mk, sf[t]);
+            }
+        }
         if (SPLIT_D) {
-            s_red[local_h][sg_half][0][lane] = float2(sf[0].thread_elements()[0], sf[0].thread_elements()[1]);
-            s_red[local_h][sg_half][1][lane] = float2(sf[1].thread_elements()[0], sf[1].thread_elements()[1]);
+            #pragma clang loop unroll(full)
+            for (uint t = 0u; t < KT; ++t) {
+                s_red[local_h][sg_d][t][lane] = float2(sf[t].thread_elements()[0], sf[t].thread_elements()[1]);
+            }
             threadgroup_barrier(mem_flags::mem_threadgroup);
         }
 
         float tmax = -INFINITY;
         #pragma clang loop unroll(full)
         for (uint t = 0u; t < KT; ++t) {
-            const float2 sum_t = SPLIT_D
-                ? (s_red[local_h][0][t][lane] + s_red[local_h][1][t][lane])
-                : float2(sf[t].thread_elements()[0], sf[t].thread_elements()[1]);
+            float2 sum_t = float2(sf[t].thread_elements()[0], sf[t].thread_elements()[1]);
+            if (SD == 2u) {
+                sum_t = s_red[local_h][0][t][lane] + s_red[local_h][1][t][lane];
+            } else if (SD == 4u) {
+                sum_t = s_red[local_h][0][t][lane] + s_red[local_h][1][t][lane]
+                      + s_red[local_h][2][t][lane] + s_red[local_h][3][t][lane];
+            }
             const float raw_s[2] = { sum_t.x, sum_t.y };
             #pragma clang loop unroll(full)
             for (uint e = 0u; e < 2u; ++e) {
@@ -963,7 +976,7 @@ kernel void dmlx_kv_tree_sdpa_split_mma_tpl(
         }
         simdgroup_matrix<bfloat, 8, 8> pb[KT];
         dmlx_mma_online_softmax_rescale_8x8<KT, DF_SLICE>(sf, tmax, m, l, pb, of);
-        if (SPLIT_D && !k_eq_v) {
+        if (!SEPARATE_V && !k_eq_v) {
             for (uint i = tid; i < TOTAL_V4; i += nt) {
                 const uint r = i >> V4_SHIFT;
                 const uint c4 = (i & (V4_PER_ROW - 1u)) << 2u;
@@ -979,23 +992,21 @@ kernel void dmlx_kv_tree_sdpa_split_mma_tpl(
                         const size_t sb = sidx * GROUPS_PER_ROW + (size_t)(c4 >> 5u);
                         const bfloat2 vsb = v_meta[sb];
                         const uchar4 vq = *((device const uchar4 *)(v_q8 + el));
-                        const float vs_s = float(vsb.x), vs_b = float(vsb.y);
-                        vv4 = bfloat4(bfloat(float(vq[0])*vs_s+vs_b), bfloat(float(vq[1])*vs_s+vs_b),
-                                      bfloat(float(vq[2])*vs_s+vs_b), bfloat(float(vq[3])*vs_s+vs_b));
+                        vv4 = bfloat4(float4(vq) * float(vsb.x) + float(vsb.y));
                     }
                 }
                 *((threadgroup bfloat4 *)(ks + r * LDK + c4)) = vv4;
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
         }
-        const threadgroup bfloat *v_stage = (SPLIT_D || k_eq_v) ? ks : vs;
+        const threadgroup bfloat *v_stage = (!SEPARATE_V || k_eq_v) ? ks : vs;
         dmlx_mma_pv_8x8<KT, DF_SLICE, LDK>(pb, v_stage + d_off, of);
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (j0 + int(BK) < s_end) threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
     if (row_ok) {
         const size_t ps = ((size_t)row * (size_t)p.n_heads + (size_t)h) * (size_t)p.n_splits + (size_t)sp;
-        if ((!SPLIT_D || sg_half == 0u) && fn == 0u) {
+        if ((!SPLIT_D || sg_d == 0u) && fn == 0u) {
             part_ml[ps] = float2(m > -1e30f ? (m * 0.6931471805599453f) : -1e38f, l);
         }
         device float *po = part_o + ps * HD + d_off + fn;
@@ -2215,6 +2226,8 @@ struct DmlxKvPagedPrefillMmaSplitParams {
 
 // Shared tiled Paged Hadamard-Q8 MMA tile loop for both 1-split prefill and Split-K
 // short-increment prefill / tree-masked speculative verify (BQ=8, BK=16).
+// Streams Q from L1 (0 q_reg regs) and uses SD=4 (DF=16) for Split-K HD=512 to stay
+// below Apple M4's register-occupancy cliff.
 template <uint HD, bool SPLIT_K>
 static inline void dmlx_kv_paged_prefill_mma_core(
     const device bfloat *q_rot,
@@ -2233,8 +2246,8 @@ static inline void dmlx_kv_paged_prefill_mma_core(
     uint tid, uint sg, uint lane, uint3 tgid,
     threadgroup bfloat *ks,
     threadgroup bfloat *vs,
-    threadgroup float2 (*s_red)[2][2][32],
-    thread simdgroup_matrix<float, 8, 8> of[(HD == 512u) ? 32u : (HD / 8u)],
+    threadgroup float2 (*s_red)[(HD == 512u) ? (SPLIT_K ? 4u : 2u) : 1u][2][32],
+    thread simdgroup_matrix<float, 8, 8> of[(HD == 512u) ? (SPLIT_K ? 16u : 32u) : (HD / 8u)],
     thread float &m,
     thread float &l,
     thread bool &row_ok,
@@ -2245,19 +2258,22 @@ static inline void dmlx_kv_paged_prefill_mma_core(
     thread uint &local_h,
     thread uint &sg_half
 ) {
-    constexpr bool SPLIT_D = (HD == 512u);
+    constexpr uint SD = (HD == 512u) ? (SPLIT_K ? 4u : 2u) : 1u;
+    constexpr bool SPLIT_D = (SD > 1u);
     constexpr uint BQ = 8u;
     constexpr uint BK = 16u;
-    constexpr uint DF = SPLIT_D ? 32u : (HD / 8u);
+    constexpr uint D_SLICE = HD / SD;
+    constexpr uint DF = D_SLICE >> 3u;
     constexpr uint KT = BK / 8u;
     constexpr uint LDK = HD + 8u;
     constexpr uint V4_PER_ROW = HD >> 2u;
     constexpr uint TOTAL_V4 = BK * V4_PER_ROW;
+    constexpr uint MAX_H_TG = 8u / SD;
 
-    const uint heads_per_tg = min(gqa_ratio, SPLIT_D ? 4u : 8u);
-    const uint head_groups = SPLIT_D ? ((gqa_ratio + 3u) / 4u) : ((gqa_ratio + 7u) / 8u);
+    const uint heads_per_tg = min(gqa_ratio, MAX_H_TG);
+    const uint head_groups = (gqa_ratio + MAX_H_TG - 1u) / MAX_H_TG;
     const uint q_blocks = SPLIT_D ? 1u : max(q_blocks_per_tg, 1u);
-    const uint nt = heads_per_tg * (SPLIT_D ? 64u : (q_blocks * 32u));
+    const uint nt = heads_per_tg * (SPLIT_D ? (SD * 32u) : (q_blocks * 32u));
 
     const uint hk = tgid.x / head_groups;
     const uint grp = tgid.x % head_groups;
@@ -2268,15 +2284,15 @@ static inline void dmlx_kv_paged_prefill_mma_core(
     h = 0u;
     d_off = 0u;
     fn = dmlx_mma_fn(lane);
-    local_h = SPLIT_D ? (sg >> 1u) : (sg % heads_per_tg);
-    sg_half = SPLIT_D ? (sg & 1u) : 0u;
+    local_h = SPLIT_D ? (sg / SD) : (sg % heads_per_tg);
+    sg_half = SPLIT_D ? (sg % SD) : 0u;
     m = -1e38f;
     l = 0.0f;
     if (row0_tg >= S || hk >= n_kv_heads || (SPLIT_K && sp >= n_splits)) return;
 
     const uint q_blk = SPLIT_D ? 0u : (sg / heads_per_tg);
     const uint row0 = row0_tg + q_blk * BQ;
-    d_off = sg_half * 256u;
+    d_off = sg_half * D_SLICE;
     h = hk * gqa_ratio + grp * heads_per_tg + local_h;
     const bool head_ok = (h < (hk + 1u) * gqa_ratio) && (h < n_heads);
     const uint h_clamped = min(h, n_heads - 1u);
@@ -2285,12 +2301,12 @@ static inline void dmlx_kv_paged_prefill_mma_core(
     row = row0 + fm;
     row_ok = (row < S) && head_ok;
     const uint r_clamped = min(row, S - 1u);
-
+    const bool full_q_block = (row0 + BQ <= S) && head_ok;
+    const uint q_row_stride = n_heads * HD;
+    const device bfloat *q_mat_base = q_rot + ((ulong)row0 * (ulong)n_heads + (ulong)h_clamped) * (ulong)HD + d_off;
     const device bfloat *qrow = q_rot + ((ulong)r_clamped * (ulong)n_heads + (ulong)h_clamped) * (ulong)HD + d_off + fn;
-    bfloat2 q_reg[DF];
     #pragma clang loop unroll(full)
     for (uint d = 0u; d < DF; ++d) {
-        q_reg[d] = row_ok ? *((const device bfloat2 *)(qrow + d * 8u)) : bfloat2(bfloat(0.0f));
         of[d] = simdgroup_matrix<float, 8, 8>(0.0f);
     }
 
@@ -2349,15 +2365,11 @@ static inline void dmlx_kv_paged_prefill_mma_core(
                 const size_t tok_off = ((size_t)r * (size_t)n_kv_heads + (size_t)hk) * (size_t)HD + c4;
                 const float ksc = float(block_scales[sc_blk_base + (size_t)r * (size_t)n_kv_heads + (size_t)hk]);
                 const char4 kq = *((const device char4 *)(k_blk + tok_off));
-                *((threadgroup bfloat4 *)(ks + r * LDK + c4)) = bfloat4(
-                    bfloat(float(kq[0]) * ksc), bfloat(float(kq[1]) * ksc),
-                    bfloat(float(kq[2]) * ksc), bfloat(float(kq[3]) * ksc));
+                *((threadgroup bfloat4 *)(ks + r * LDK + c4)) = bfloat4(float4(kq) * ksc);
                 if (separate_v) {
                     const float vsc = float(block_scales[sc_blk_base + (16u + (size_t)r) * (size_t)n_kv_heads + (size_t)hk]);
                     const char4 vq = *((const device char4 *)(v_blk_ptr + tok_off));
-                    *((threadgroup bfloat4 *)(vs + r * LDK + c4)) = bfloat4(
-                        bfloat(float(vq[0]) * vsc), bfloat(float(vq[1]) * vsc),
-                        bfloat(float(vq[2]) * vsc), bfloat(float(vq[3]) * vsc));
+                    *((threadgroup bfloat4 *)(vs + r * LDK + c4)) = bfloat4(float4(vq) * vsc);
                 }
             }
         } else {
@@ -2380,7 +2392,25 @@ static inline void dmlx_kv_paged_prefill_mma_core(
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
         simdgroup_matrix<float, 8, 8> sf[KT];
-        dmlx_mma_qk_8x8<KT, DF, LDK>(q_reg, ks + d_off, sf);
+        #pragma clang loop unroll(full)
+        for (uint t = 0u; t < KT; ++t) sf[t] = simdgroup_matrix<float, 8, 8>(0.0f);
+        #pragma clang loop unroll(full)
+        for (uint d = 0u; d < DF; ++d) {
+            simdgroup_matrix<bfloat, 8, 8> mq;
+            if (full_q_block) {
+                simdgroup_load(mq, q_mat_base + d * 8u, q_row_stride);
+            } else {
+                const bfloat2 q2 = row_ok ? *((const device bfloat2 *)(qrow + d * 8u)) : bfloat2(bfloat(0.0f));
+                mq.thread_elements()[0] = q2.x;
+                mq.thread_elements()[1] = q2.y;
+            }
+            #pragma clang loop unroll(full)
+            for (uint t = 0u; t < KT; ++t) {
+                simdgroup_matrix<bfloat, 8, 8> mk;
+                simdgroup_load(mk, ks + t * 8u * LDK + d_off + d * 8u, LDK, ulong2(0, 0), true);
+                simdgroup_multiply_accumulate(sf[t], mq, mk, sf[t]);
+            }
+        }
 
         if (SPLIT_D) {
             #pragma clang loop unroll(full)
@@ -2393,9 +2423,13 @@ static inline void dmlx_kv_paged_prefill_mma_core(
         float tmax = -INFINITY;
         #pragma clang loop unroll(full)
         for (uint t = 0u; t < KT; ++t) {
-            const float2 sum_t = SPLIT_D
-                ? (s_red[local_h][0][t][lane] + s_red[local_h][1][t][lane])
-                : float2(sf[t].thread_elements()[0], sf[t].thread_elements()[1]);
+            float2 sum_t = float2(sf[t].thread_elements()[0], sf[t].thread_elements()[1]);
+            if (SD == 2u) {
+                sum_t = s_red[local_h][0][t][lane] + s_red[local_h][1][t][lane];
+            } else if (SD == 4u) {
+                sum_t = s_red[local_h][0][t][lane] + s_red[local_h][1][t][lane]
+                      + s_red[local_h][2][t][lane] + s_red[local_h][3][t][lane];
+            }
             const float raw_s[2] = { sum_t.x, sum_t.y };
             #pragma clang loop unroll(full)
             for (uint e = 0u; e < 2u; ++e) {
@@ -2429,9 +2463,7 @@ static inline void dmlx_kv_paged_prefill_mma_core(
                     const size_t tok_off = ((size_t)r * (size_t)n_kv_heads + (size_t)hk) * (size_t)HD + c4;
                     const float vsc = float(block_scales[sc_blk_base + (16u + (size_t)r) * (size_t)n_kv_heads + (size_t)hk]);
                     const char4 vq = *((const device char4 *)(v_blk_ptr + tok_off));
-                    *((threadgroup bfloat4 *)(ks + r * LDK + c4)) = bfloat4(
-                        bfloat(float(vq[0]) * vsc), bfloat(float(vq[1]) * vsc),
-                        bfloat(float(vq[2]) * vsc), bfloat(float(vq[3]) * vsc));
+                    *((threadgroup bfloat4 *)(ks + r * LDK + c4)) = bfloat4(float4(vq) * vsc);
                 } else {
                     const uint ti = ti0 + r;
                     const size_t t_off = ((size_t)ti * (size_t)n_kv_heads + (size_t)hk) * (size_t)HD + c4;
@@ -2469,16 +2501,17 @@ kernel void dmlx_kv_paged_prefill_mma_tpl(
     uint lane                             [[thread_index_in_simdgroup]],
     uint2 tgid                            [[threadgroup_position_in_grid]])
 {
-    constexpr bool SPLIT_D = (HD == 512u);
+    constexpr uint SD = (HD == 512u) ? 2u : 1u;
+    constexpr bool SPLIT_D = (SD > 1u);
     constexpr uint BK = 16u;
-    constexpr uint DF = SPLIT_D ? 32u : (HD / 8u);
+    constexpr uint DF = (HD / SD) >> 3u;
     constexpr uint LDK = HD + 8u;
     constexpr float INV_SQRT_HD = (HD == 128u) ? 0.08838834764831845f
                                 : ((HD == 256u) ? 0.0625f : 0.04419417382415922f);
 
     threadgroup bfloat ks[BK * LDK];
     threadgroup bfloat vs[SPLIT_D ? 1u : (BK * LDK)];
-    threadgroup float2 s_red[SPLIT_D ? 4u : 1u][2][2][32];
+    threadgroup float2 s_red[SPLIT_D ? 4u : 1u][SD][2][32];
 
     simdgroup_matrix<float, 8, 8> of[DF];
     float m, l;
@@ -2598,14 +2631,15 @@ kernel void dmlx_kv_paged_prefill_mma_split_tpl(
     uint lane                                    [[thread_index_in_simdgroup]],
     uint3 tgid                                   [[threadgroup_position_in_grid]])
 {
-    constexpr bool SPLIT_D = (HD == 512u);
+    constexpr uint SD = (HD == 512u) ? 4u : 1u;
+    constexpr bool SPLIT_D = (SD > 1u);
     constexpr uint BK = 16u;
-    constexpr uint DF = SPLIT_D ? 32u : (HD / 8u);
+    constexpr uint DF = (HD / SD) >> 3u;
     constexpr uint LDK = HD + 8u;
 
     threadgroup bfloat ks[BK * LDK];
     threadgroup bfloat vs[SPLIT_D ? 1u : (BK * LDK)];
-    threadgroup float2 s_red[SPLIT_D ? 4u : 1u][2][2][32];
+    threadgroup float2 s_red[SPLIT_D ? 2u : 1u][SD][2][32];
 
     simdgroup_matrix<float, 8, 8> of[DF];
     float m, l;
