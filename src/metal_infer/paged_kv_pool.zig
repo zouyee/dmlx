@@ -219,6 +219,7 @@ pub const DmlxKvPagedPrefillMmaSplitParams = extern struct {
 
 pub const PagedKvPipelines = struct {
     head_dim: u16 = 0,
+    has_nax: bool = false,
     owned_lib: ?*anyopaque = null,
     owned_mpp_lib: ?*anyopaque = null,
     p_wht_rows: ?*anyopaque = null,
@@ -227,14 +228,17 @@ pub const PagedKvPipelines = struct {
     p_dcbox_score: ?*anyopaque = null,
     p_sdpa_split: ?*anyopaque = null,
     p_sdpa_merge: ?*anyopaque = null,
+    p_sdpa_merge_f16: ?*anyopaque = null,
     p_sdpa_merge_sink: ?*anyopaque = null,
     p_sdpa_merge_gated_f16: ?*anyopaque = null,
     p_sdpa_merge_gated_bf16: ?*anyopaque = null,
     p_prefill_mma_bf16: ?*anyopaque = null,
+    p_prefill_mma_f16: ?*anyopaque = null,
     p_prefill_mma_bf16_gate: ?*anyopaque = null,
     p_prefill_mma_f16_gate: ?*anyopaque = null,
     p_prefill_mma_split: ?*anyopaque = null,
     p_prefill_mpp_bf16: ?*anyopaque = null,
+    p_prefill_mpp_f16: ?*anyopaque = null,
     p_prefill_mpp_bf16_gate: ?*anyopaque = null,
     p_prefill_mpp_f16_gate: ?*anyopaque = null,
     p_tail_copy: ?*anyopaque = null,
@@ -255,7 +259,7 @@ pub const PagedKvPipelines = struct {
     }
 
     pub fn init(dev: *anyopaque, lib: *anyopaque, head_dim: u16, tag: [*:0]const u8) !PagedKvPipelines {
-        const names: [19][*:0]const u8 = switch (head_dim) {
+        const names: [21][*:0]const u8 = switch (head_dim) {
             128 => .{
                 "dmlx_kv_wht_rows_128",
                 "dmlx_kv_seal_block_hq8_128",
@@ -263,6 +267,7 @@ pub const PagedKvPipelines = struct {
                 "dmlx_kv_dcbox_score_blocks_128",
                 "dmlx_kv_paged_sdpa_split_hq8_128",
                 "dmlx_kv_paged_sdpa_merge_hq8_128",
+                "dmlx_kv_paged_sdpa_merge_f16_hq8_128",
                 "dmlx_kv_paged_sdpa_merge_gated_f16_hq8_128",
                 "dmlx_kv_paged_sdpa_merge_gated_bf16_hq8_128",
                 "dmlx_kv_paged_promote_tail_128",
@@ -272,6 +277,7 @@ pub const PagedKvPipelines = struct {
                 "dmlx_kv_expand_super_cands",
                 "dmlx_kv_remap_cand_blocks",
                 "dmlx_kv_paged_prefill_mma_bf16_128",
+                "dmlx_kv_paged_prefill_mma_f16_128",
                 "dmlx_kv_paged_prefill_mma_bf16_gate_128",
                 "dmlx_kv_paged_prefill_mma_f16_gate_128",
                 "dmlx_kv_paged_sdpa_merge_sink_hq8_128",
@@ -284,6 +290,7 @@ pub const PagedKvPipelines = struct {
                 "dmlx_kv_dcbox_score_blocks_256",
                 "dmlx_kv_paged_sdpa_split_hq8_256",
                 "dmlx_kv_paged_sdpa_merge_hq8_256",
+                "dmlx_kv_paged_sdpa_merge_f16_hq8_256",
                 "dmlx_kv_paged_sdpa_merge_gated_f16_hq8_256",
                 "dmlx_kv_paged_sdpa_merge_gated_bf16_hq8_256",
                 "dmlx_kv_paged_promote_tail_256",
@@ -293,6 +300,7 @@ pub const PagedKvPipelines = struct {
                 "dmlx_kv_expand_super_cands",
                 "dmlx_kv_remap_cand_blocks",
                 "dmlx_kv_paged_prefill_mma_bf16_256",
+                "dmlx_kv_paged_prefill_mma_f16_256",
                 "dmlx_kv_paged_prefill_mma_bf16_gate_256",
                 "dmlx_kv_paged_prefill_mma_f16_gate_256",
                 "dmlx_kv_paged_sdpa_merge_sink_hq8_256",
@@ -305,6 +313,7 @@ pub const PagedKvPipelines = struct {
                 "dmlx_kv_dcbox_score_blocks_512",
                 "dmlx_kv_paged_sdpa_split_hq8_512",
                 "dmlx_kv_paged_sdpa_merge_hq8_512",
+                "dmlx_kv_paged_sdpa_merge_f16_hq8_512",
                 "dmlx_kv_paged_sdpa_merge_gated_f16_hq8_512",
                 "dmlx_kv_paged_sdpa_merge_gated_bf16_hq8_512",
                 "dmlx_kv_paged_promote_tail_512",
@@ -314,6 +323,7 @@ pub const PagedKvPipelines = struct {
                 "dmlx_kv_expand_super_cands",
                 "dmlx_kv_remap_cand_blocks",
                 "dmlx_kv_paged_prefill_mma_bf16_512",
+                "dmlx_kv_paged_prefill_mma_f16_512",
                 "dmlx_kv_paged_prefill_mma_bf16_gate_512",
                 "dmlx_kv_paged_prefill_mma_f16_gate_512",
                 "dmlx_kv_paged_sdpa_merge_sink_hq8_512",
@@ -321,29 +331,33 @@ pub const PagedKvPipelines = struct {
             },
             else => return error.UnsupportedHeadDim,
         };
-        var psos: [19]?*anyopaque = .{null} ** 19;
-        mtl.dmlx_mtl_make_psos_batch(dev, lib, &names, &psos, 19, tag);
+        var psos: [21]?*anyopaque = .{null} ** 21;
+        mtl.dmlx_mtl_make_psos_batch(dev, lib, &names, &psos, 21, tag);
+        const has_nax = shim.supportsNax(dev);
         var out = PagedKvPipelines{
             .head_dim = head_dim,
+            .has_nax = has_nax,
             .p_wht_rows = psos[0],
             .p_seal_hq8 = psos[1],
             .p_build_super = psos[2],
             .p_dcbox_score = psos[3],
             .p_sdpa_split = psos[4],
             .p_sdpa_merge = psos[5],
-            .p_sdpa_merge_gated_f16 = psos[6],
-            .p_sdpa_merge_gated_bf16 = psos[7],
-            .p_promote_tail = psos[8],
-            .p_tail_copy = psos[9],
-            .p_tail_gather = psos[10],
-            .p_topk_blocks = psos[11],
-            .p_expand_super = psos[12],
-            .p_remap_cand = psos[13],
-            .p_prefill_mma_bf16 = psos[14],
-            .p_prefill_mma_bf16_gate = psos[15],
-            .p_prefill_mma_f16_gate = psos[16],
-            .p_sdpa_merge_sink = psos[17],
-            .p_prefill_mma_split = psos[18],
+            .p_sdpa_merge_f16 = psos[6],
+            .p_sdpa_merge_gated_f16 = psos[7],
+            .p_sdpa_merge_gated_bf16 = psos[8],
+            .p_promote_tail = psos[9],
+            .p_tail_copy = psos[10],
+            .p_tail_gather = psos[11],
+            .p_topk_blocks = psos[12],
+            .p_expand_super = psos[13],
+            .p_remap_cand = psos[14],
+            .p_prefill_mma_bf16 = psos[15],
+            .p_prefill_mma_f16 = psos[16],
+            .p_prefill_mma_bf16_gate = psos[17],
+            .p_prefill_mma_f16_gate = psos[18],
+            .p_sdpa_merge_sink = psos[19],
+            .p_prefill_mma_split = psos[20],
         };
         for (psos) |p| {
             if (p == null) {
@@ -351,37 +365,41 @@ pub const PagedKvPipelines = struct {
                 return error.PagedKvPipelineFailed;
             }
         }
-        if (runtime_config.metalAttnMppEnabled(shim.supportsMetal4Dev(dev), shim.supportsNax(dev), head_dim)) {
+        if (runtime_config.metalAttnMppEnabled(shim.supportsMetal4Dev(dev), has_nax, head_dim)) {
             const mpp_def: [*:0]const u8 = switch (head_dim) {
                 128 => "#define DMLX_PAGED_ATTN_MPP 1\n#define DMLX_KV_PAGED_HD 128",
                 256 => "#define DMLX_PAGED_ATTN_MPP 1\n#define DMLX_KV_PAGED_HD 256",
                 else => "#define DMLX_PAGED_ATTN_MPP 1\n#define DMLX_KV_PAGED_HD 512",
             };
             if (shim.compileLibraryWithDefines(dev, mpp_def, false, shaders.metal_prefill_attn_mpp.ptr, true, 4, 0, tag)) |mpp_lib| {
-                const mpp_names: [3][*:0]const u8 = switch (head_dim) {
+                const mpp_names: [4][*:0]const u8 = switch (head_dim) {
                     128 => .{
                         "dmlx_kv_paged_prefill_mpp_bf16_128",
+                        "dmlx_kv_paged_prefill_mpp_f16_128",
                         "dmlx_kv_paged_prefill_mpp_bf16_gate_128",
                         "dmlx_kv_paged_prefill_mpp_f16_gate_128",
                     },
                     256 => .{
                         "dmlx_kv_paged_prefill_mpp_bf16_256",
+                        "dmlx_kv_paged_prefill_mpp_f16_256",
                         "dmlx_kv_paged_prefill_mpp_bf16_gate_256",
                         "dmlx_kv_paged_prefill_mpp_f16_gate_256",
                     },
                     else => .{
                         "dmlx_kv_paged_prefill_mpp_bf16_512",
+                        "dmlx_kv_paged_prefill_mpp_f16_512",
                         "dmlx_kv_paged_prefill_mpp_bf16_gate_512",
                         "dmlx_kv_paged_prefill_mpp_f16_gate_512",
                     },
                 };
-                var mpp_psos: [3]?*anyopaque = .{ null, null, null };
-                mtl.dmlx_mtl_make_psos_batch(dev, mpp_lib, &mpp_names, &mpp_psos, 3, tag);
-                if (mpp_psos[0] != null and mpp_psos[1] != null and mpp_psos[2] != null) {
+                var mpp_psos: [4]?*anyopaque = .{ null, null, null, null };
+                mtl.dmlx_mtl_make_psos_batch(dev, mpp_lib, &mpp_names, &mpp_psos, 4, tag);
+                if (mpp_psos[0] != null and mpp_psos[1] != null and mpp_psos[2] != null and mpp_psos[3] != null) {
                     out.owned_mpp_lib = mpp_lib;
                     out.p_prefill_mpp_bf16 = mpp_psos[0];
-                    out.p_prefill_mpp_bf16_gate = mpp_psos[1];
-                    out.p_prefill_mpp_f16_gate = mpp_psos[2];
+                    out.p_prefill_mpp_f16 = mpp_psos[1];
+                    out.p_prefill_mpp_bf16_gate = mpp_psos[2];
+                    out.p_prefill_mpp_f16_gate = mpp_psos[3];
                 } else {
                     for (&mpp_psos) |*mp| shim.release(mp);
                     mtl.dmlx_mtl_release(mpp_lib);
@@ -389,6 +407,26 @@ pub const PagedKvPipelines = struct {
             }
         }
         return out;
+    }
+
+    pub inline fn prefillMppPso(self: *const PagedKvPipelines, gated_out: ?PagedKvStore.GatedOutDesc) ?*anyopaque {
+        if (gated_out) |go| {
+            if (go.hasGate()) {
+                return if (go.out_is_f16) self.p_prefill_mpp_f16_gate else self.p_prefill_mpp_bf16_gate;
+            }
+            return if (go.out_is_f16) self.p_prefill_mpp_f16 else self.p_prefill_mpp_bf16;
+        }
+        return self.p_prefill_mpp_bf16;
+    }
+
+    pub inline fn prefillMmaPso(self: *const PagedKvPipelines, gated_out: ?PagedKvStore.GatedOutDesc) ?*anyopaque {
+        if (gated_out) |go| {
+            if (go.hasGate()) {
+                return if (go.out_is_f16) self.p_prefill_mma_f16_gate else self.p_prefill_mma_bf16_gate;
+            }
+            return if (go.out_is_f16) self.p_prefill_mma_f16 else self.p_prefill_mma_bf16;
+        }
+        return self.p_prefill_mma_bf16;
     }
 
     pub fn deinit(self: *PagedKvPipelines) void {
@@ -3018,12 +3056,16 @@ pub const PagedKvStore = struct {
     };
 
     pub const GatedOutDesc = struct {
-        gate_buf: ?*anyopaque,
+        gate_buf: ?*anyopaque = null,
         gate_base_off: usize = 0,
-        gate_row_stride: u32,
-        gate_head_stride: u32,
-        gate_head_offset: u32,
+        gate_row_stride: u32 = 0,
+        gate_head_stride: u32 = 0,
+        gate_head_offset: u32 = 0,
         out_is_f16: bool = true,
+
+        pub inline fn hasGate(self: GatedOutDesc) bool {
+            return self.gate_buf != null;
+        }
     };
 
     pub fn encodeTailCopy(
@@ -3566,10 +3608,7 @@ pub const PagedKvStore = struct {
         const dummy = sly.b_slot_table;
         ly.bindChunkResources(enc, false);
         const gqa = n_heads / self.geom.n_kv_heads;
-        const mpp_pso = if (gated_out) |go|
-            (if (go.out_is_f16) psos.p_prefill_mpp_f16_gate else psos.p_prefill_mpp_bf16_gate)
-        else
-            psos.p_prefill_mpp_bf16;
+        const mpp_pso = psos.prefillMppPso(gated_out);
         const use_mpp = (mpp_pso != null and S >= 16);
         const is_split_d = (self.geom.head_dim == 512);
         const s_blocks8: u32 = (S + 7) / 8;
@@ -3593,15 +3632,11 @@ pub const PagedKvStore = struct {
                 q_blocks_per_tg = std.math.floorPowerOfTwo(u32, @min(q_blocks_per_tg, max_qb));
             }
         }
-        const pso = if (use_mpp)
-            mpp_pso
-        else if (gated_out) |go|
-            (if (go.out_is_f16) psos.p_prefill_mma_f16_gate else psos.p_prefill_mma_bf16_gate)
-        else
-            psos.p_prefill_mma_bf16;
-        const g_buf = if (gated_out) |go| go.gate_buf else q_rot;
-        const g_off = if (gated_out) |go|
-            go.gate_base_off + @as(usize, row_base_idx) * @as(usize, go.gate_row_stride) * @sizeOf(u16)
+        const pso = if (use_mpp) mpp_pso else psos.prefillMmaPso(gated_out);
+        const has_gate = (gated_out != null and gated_out.?.hasGate());
+        const g_buf = if (has_gate) gated_out.?.gate_buf else q_rot;
+        const g_off = if (has_gate)
+            gated_out.?.gate_base_off + @as(usize, row_base_idx) * @as(usize, gated_out.?.gate_row_stride) * @sizeOf(u16)
         else
             q_off;
         const prm = DmlxKvPagedPrefillMmaParams{
@@ -3708,12 +3743,12 @@ pub const PagedKvStore = struct {
         if (n_heads % self.geom.n_kv_heads != 0) return false;
         const gqa = n_heads / self.geom.n_kv_heads;
         if (gqa == 0 or gqa > 32) return false;
-        if (self.geom.head_dim == 512 and !is_tree and S >= 16 and n_heads >= 16) {
-            const mpp_pso = if (gated_out) |go|
-                (if (go.out_is_f16) psos.p_prefill_mpp_f16_gate else psos.p_prefill_mpp_bf16_gate)
-            else
-                psos.p_prefill_mpp_bf16;
-            if (mpp_pso != null) return false;
+        if (!is_tree and S >= 16 and psos.prefillMppPso(gated_out) != null) {
+            // Apple NAX hardware prefers Metal 4 MPP across HD=128/256/512; non-NAX
+            // prefers MPP on HD=512 (n_heads >= 16) and Split-K MMA on HD=128/256.
+            if (psos.has_nax or (self.geom.head_dim == 512 and n_heads >= 16)) {
+                return false;
+            }
         }
         return true;
     }
@@ -3827,7 +3862,8 @@ pub const PagedKvStore = struct {
             grid,
             tg,
         );
-        if (gated_out) |go| {
+        if (gated_out != null and gated_out.?.hasGate()) {
+            const go = gated_out.?;
             const g_off = go.gate_base_off + @as(usize, row_base_idx) * @as(usize, go.gate_row_stride) * @sizeOf(u16);
             const mprm = [6]u32{ n_heads, S, go.gate_row_stride, go.gate_head_stride, go.gate_head_offset, n_splits };
             ce.runTgB(
@@ -3837,8 +3873,9 @@ pub const PagedKvStore = struct {
                 .{ psos.tgWidth(), 1, 1 },
             );
         } else {
+            const merge_pso = if (gated_out != null and gated_out.?.out_is_f16) psos.p_sdpa_merge_f16 else psos.p_sdpa_merge;
             ce.runTgB(
-                psos.p_sdpa_merge,
+                merge_pso,
                 .{ scratch.b_part_o, scratch.b_part_ml, vc.bo(out_buf, o_off), n_heads, S, n_splits },
                 .{ n_heads, S, 1 },
                 .{ psos.tgWidth(), 1, 1 },
@@ -4007,7 +4044,8 @@ pub const PagedKvStore = struct {
             .{ n_heads / grp_y, sub_s, n_splits },
             .{ 32, grp_y, 1 },
         );
-        if (gated_out) |go| {
+        if (gated_out != null and gated_out.?.hasGate()) {
+            const go = gated_out.?;
             const g_off = go.gate_base_off + @as(usize, row_base_idx) * @as(usize, go.gate_row_stride) * @sizeOf(u16);
             const mprm = [6]u32{ n_heads, sub_s, go.gate_row_stride, go.gate_head_stride, go.gate_head_offset, n_splits };
             ce.runTgB(
@@ -4017,8 +4055,9 @@ pub const PagedKvStore = struct {
                 .{ psos.tgWidth(), 1, 1 },
             );
         } else {
+            const merge_pso = if (gated_out != null and gated_out.?.out_is_f16) psos.p_sdpa_merge_f16 else psos.p_sdpa_merge;
             ce.runTgB(
-                psos.p_sdpa_merge,
+                merge_pso,
                 .{ scratch.b_part_o, scratch.b_part_ml, vc.bo(out_buf, o_off), n_heads, sub_s, n_splits },
                 .{ n_heads, sub_s, 1 },
                 .{ psos.tgWidth(), 1, 1 },

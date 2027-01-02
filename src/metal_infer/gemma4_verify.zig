@@ -1179,6 +1179,7 @@ fn encodeGemma4GlobalPagedAttn(
     raw_is_f32: i32,
     is_spec_verify: bool,
     is_ane: bool,
+    out_is_f16: bool,
     enc_concurrent: c_int,
 ) c_int {
     const pkv = e.paged_kv orelse return -1;
@@ -1212,7 +1213,8 @@ fn encodeGemma4GlobalPagedAttn(
         ce.runTg(e.paged_psos.p_wht_rows, .{ vc.bo(scr.b_k_stage, @as(usize, tail_len) * row_kv_bytes), vc.bo(scr.b_tk_rot, @as(usize, tail_len) * row_kv_bytes), nkv, rows, @as(u32, 1) }, .{ nkv, rows, 1 }, .{ e.paged_psos.tgWidth(), 1, 1 });
         ce.runTgB(e.paged_psos.p_wht_rows, .{ vc.bo(scr.b_v_stage, @as(usize, tail_len) * row_kv_bytes), vc.bo(scr.b_tv_rot, @as(usize, tail_len) * row_kv_bytes), nkv, rows, @as(u32, 1) }, .{ nkv, rows, 1 }, .{ e.paged_psos.tgWidth(), 1, 1 });
 
-        if (!pkv.encodeSessionSdpaTiled(slot, enc_p, cb_p, queue, ec, &e.paged_psos, scr, gi, e.b_paged_q_rot, q_bf16_off, scr.b_tk_rot, 0, scr.b_tv_rot, 0, null, e.b_attn_out, q_bf16_off, null, rows, nh, n_sealed, tail_len, total_stage, .prefill, 1.0, enc_concurrent)) return -1;
+        const out_desc: ?paged_kv_mod.PagedKvStore.GatedOutDesc = if (out_is_f16) .{ .out_is_f16 = true } else null;
+        if (!pkv.encodeSessionSdpaTiled(slot, enc_p, cb_p, queue, ec, &e.paged_psos, scr, gi, e.b_paged_q_rot, q_bf16_off, scr.b_tk_rot, 0, scr.b_tv_rot, 0, null, e.b_attn_out, q_bf16_off, out_desc, rows, nh, n_sealed, tail_len, total_stage, .prefill, 1.0, enc_concurrent)) return -1;
         if (!pkv.encodeSessionSealAndSaveTailFromStageEnc(slot, enc_p, cb_p, ec, &e.paged_psos, stage, gi, n_sealed, n_new_blks, new_tail, 0, enc_concurrent)) return -1;
         return 0;
     }
@@ -1225,7 +1227,8 @@ fn encodeGemma4GlobalPagedAttn(
     ce.runTg(e.paged_psos.p_wht_rows, .{ vc.bo(sly.b_tail_k, @as(usize, tail_len) * row_kv_bytes), vc.bo(sly.b_tail_k, @as(usize, rot_row0 + tail_len) * row_kv_bytes), nkv, rows, @as(u32, 1) }, .{ nkv, rows, 1 }, .{ e.paged_psos.tgWidth(), 1, 1 });
     ce.runTgB(e.paged_psos.p_wht_rows, .{ vc.bo(sly.b_tail_v, @as(usize, tail_len) * row_kv_bytes), vc.bo(sly.b_tail_v, @as(usize, rot_row0 + tail_len) * row_kv_bytes), nkv, rows, @as(u32, 1) }, .{ nkv, rows, 1 }, .{ e.paged_psos.tgWidth(), 1, 1 });
 
-    if (!pkv.encodeSessionSdpaTiled(slot, enc_p, cb_p, queue, ec, &e.paged_psos, scr, gi, e.b_paged_q_rot, q_bf16_off, sly.b_tail_k, rot_byte_off, sly.b_tail_v, rot_byte_off, vc.bo(e.b_verify_parents, par_off), e.b_attn_out, q_bf16_off, null, rows, nh, n_sealed, tail_len, tail_len + rows, if (is_spec_verify) .verify_tree else .verify_chain, 1.0, enc_concurrent)) return -1;
+    const out_desc: ?paged_kv_mod.PagedKvStore.GatedOutDesc = if (out_is_f16) .{ .out_is_f16 = true } else null;
+    if (!pkv.encodeSessionSdpaTiled(slot, enc_p, cb_p, queue, ec, &e.paged_psos, scr, gi, e.b_paged_q_rot, q_bf16_off, sly.b_tail_k, rot_byte_off, sly.b_tail_v, rot_byte_off, vc.bo(e.b_verify_parents, par_off), e.b_attn_out, q_bf16_off, out_desc, rows, nh, n_sealed, tail_len, tail_len + rows, if (is_spec_verify) .verify_tree else .verify_chain, 1.0, enc_concurrent)) return -1;
     if (!is_spec_verify) {
         const total_tail: u32 = tail_len + rows;
         if (!pkv.encodeSessionSealAndShiftTailInPlaceEnc(slot, enc_p, cb_p, ec, &e.paged_psos, gi, n_sealed, total_tail >> 4, total_tail & 15, 0, enc_concurrent)) return -1;
@@ -1353,7 +1356,7 @@ fn encodeTransformerLayers(
         const q_dim = nh * hd;
         const kv_dim = nkv * hd;
         const proj_f32: i32 = if (lb.q_proj.weight_kind == @intFromEnum(WeightKind.f32)) 1 else 0;
-        const attn_use_f16: i32 = if (use_paged_layer) 0 else use_f16;
+        const attn_use_f16: i32 = use_f16;
 
         if (encodeLinear(e, prof.enc.*.?, ec, e.b_norm, 0, &lb.q_proj, e.b_q_raw, 0, n_tokens, q_dim, H, 0, 0, use_f16, proj_f32) != 0) return -1;
         if (encodeLinear(e, prof.enc.*.?, ec, e.b_norm, 0, &lb.k_proj, e.b_k_raw, 0, n_tokens, kv_dim, H, 0, 0, use_f16, proj_f32) != 0) return -1;
@@ -1383,7 +1386,7 @@ fn encodeTransformerLayers(
                     e.paged_kv.?.finishAsyncPrefetch() catch |err| {
                         std.log.warn("[gemma4_verify] finishAsyncPrefetch layer={d} failed: {}", .{ lb.global_idx, err });
                     };
-                    if (encodeGemma4GlobalPagedAttn(prof.enc, prof.cb, prof.queue, ec, e, lb, s.slot, 0, n_tokens, s.start_pos, 0, proj_f32, s.is_spec, false, 1) != 0) return -1;
+                    if (encodeGemma4GlobalPagedAttn(prof.enc, prof.cb, prof.queue, ec, e, lb, s.slot, 0, n_tokens, s.start_pos, 0, proj_f32, s.is_spec, false, attn_use_f16 != 0, 1) != 0) return -1;
                     next_global_idx += 1;
                 } else {
                     const kv = &e.kv_slots[s.slot].?[li];
@@ -1407,7 +1410,7 @@ fn encodeTransformerLayers(
                         // Separate concurrent-encoder dispatches sharing `paged_scratch` across paged slots.
                         if (n_paged_done > 0) mtl.dmlx_mtl_enc_barrier(prof.enc.*.?);
                         const pos_off: usize = @as(usize, @intCast(it.row_off)) * @sizeOf(i32);
-                        if (encodeGemma4GlobalPagedAttn(prof.enc, prof.cb, prof.queue, ec, e, lb, it.slot, @intCast(it.row_off), it.n, it.pos, pos_off, proj_f32, true, false, 1) != 0) return -1;
+                        if (encodeGemma4GlobalPagedAttn(prof.enc, prof.cb, prof.queue, ec, e, lb, it.slot, @intCast(it.row_off), it.n, it.pos, pos_off, proj_f32, true, false, attn_use_f16 != 0, 1) != 0) return -1;
                         n_paged_done += 1;
                     }
                     next_global_idx += 1;
@@ -2531,7 +2534,7 @@ fn encodeAneHalfAttn(
     const tok_off: usize = ro_u * @sizeOf(u32);
     const pos_off: usize = ro_u * @sizeOf(i32);
     const use_paged_layer = use_paged_kv and lb.is_sliding == 0;
-    const attn_use_f16: i32 = if (use_paged_layer) 0 else 1;
+    const attn_use_f16: i32 = 1;
     var ec = shim.EncoderCache{};
     var enc = enc_p.*.?;
 
@@ -2550,7 +2553,7 @@ fn encodeAneHalfAttn(
         e.paged_kv.?.finishAsyncPrefetch() catch |err| {
             std.log.warn("[gemma4_verify] ANE finishAsyncPrefetch layer={d} failed: {}", .{ lb.global_idx, err });
         };
-        if (encodeGemma4GlobalPagedAttn(enc_p, cb_p, queue, &ec, e, lb, slot, 0, rows, start_pos_h, pos_off, 0, false, true, 1) != 0) return -1;
+        if (encodeGemma4GlobalPagedAttn(enc_p, cb_p, queue, &ec, e, lb, slot, 0, rows, start_pos_h, pos_off, 0, false, true, attn_use_f16 != 0, 1) != 0) return -1;
         enc = enc_p.*.?;
     } else {
         const kv = &e.kv_slots[slot].?[li];

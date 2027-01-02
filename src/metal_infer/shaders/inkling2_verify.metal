@@ -1733,12 +1733,18 @@ static inline void ink2_mxfp8_tile(
 
     for (int k0 = int(lane) * 8; k0 < K; k0 += 256) {
         const int kg = k0 >> 5;
-        uint2 wq[4];
+        float4 w0[4], w1[4];
         float sc[4];
         #pragma clang loop unroll(full)
         for (int r = 0; r < 4; ++r) {
-            wq[r] = *((const device uint2*)(wr + ulong(r) * ulong(K) + k0));
+            const uint2 wq = *((const device uint2*)(wr + ulong(r) * ulong(K) + k0));
             sc[r] = ink2_mx_e8m0(sr[r * KG + kg]);
+            const uint lo = wq.x;
+            const uint hi = wq.y;
+            w0[r] = float4(ink2_mx_fp8(lo & 0xFFu), ink2_mx_fp8((lo >> 8) & 0xFFu),
+                           ink2_mx_fp8((lo >> 16) & 0xFFu), ink2_mx_fp8(lo >> 24));
+            w1[r] = float4(ink2_mx_fp8(hi & 0xFFu), ink2_mx_fp8((hi >> 8) & 0xFFu),
+                           ink2_mx_fp8((hi >> 16) & 0xFFu), ink2_mx_fp8(hi >> 24));
         }
         #pragma clang loop unroll(full)
         for (int v = 0; v < V; ++v) {
@@ -1747,13 +1753,7 @@ static inline void ink2_mxfp8_tile(
             const float4 x1 = float4(xp[1]);
             #pragma clang loop unroll(full)
             for (int r = 0; r < 4; ++r) {
-                const uint lo = wq[r].x;
-                const uint hi = wq[r].y;
-                const float4 w0 = float4(ink2_mx_fp8(lo & 0xFFu), ink2_mx_fp8((lo >> 8) & 0xFFu),
-                                         ink2_mx_fp8((lo >> 16) & 0xFFu), ink2_mx_fp8(lo >> 24));
-                const float4 w1 = float4(ink2_mx_fp8(hi & 0xFFu), ink2_mx_fp8((hi >> 8) & 0xFFu),
-                                         ink2_mx_fp8((hi >> 16) & 0xFFu), ink2_mx_fp8(hi >> 24));
-                acc[v][r] = fma(sc[r], dot(x0, w0) + dot(x1, w1), acc[v][r]);
+                acc[v][r] = fma(sc[r], dot(x0, w0[r]) + dot(x1, w1[r]), acc[v][r]);
             }
         }
     }

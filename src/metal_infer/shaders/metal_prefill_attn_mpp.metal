@@ -1090,16 +1090,19 @@ kernel void dmlx_kv_paged_prefill_mpp_tpl(
 
 #if !defined(DMLX_KV_PAGED_HD) || DMLX_KV_PAGED_HD == 128
 INST_PAGED_PREFILL_MPP(dmlx_kv_paged_prefill_mpp_bf16_128,      128u, bfloat, false);
+INST_PAGED_PREFILL_MPP(dmlx_kv_paged_prefill_mpp_f16_128,       128u, half,   false);
 INST_PAGED_PREFILL_MPP(dmlx_kv_paged_prefill_mpp_bf16_gate_128, 128u, bfloat, true);
 INST_PAGED_PREFILL_MPP(dmlx_kv_paged_prefill_mpp_f16_gate_128,  128u, half,   true);
 #endif
 #if !defined(DMLX_KV_PAGED_HD) || DMLX_KV_PAGED_HD == 256
 INST_PAGED_PREFILL_MPP(dmlx_kv_paged_prefill_mpp_bf16_256,      256u, bfloat, false);
+INST_PAGED_PREFILL_MPP(dmlx_kv_paged_prefill_mpp_f16_256,       256u, half,   false);
 INST_PAGED_PREFILL_MPP(dmlx_kv_paged_prefill_mpp_bf16_gate_256, 256u, bfloat, true);
 INST_PAGED_PREFILL_MPP(dmlx_kv_paged_prefill_mpp_f16_gate_256,  256u, half,   true);
 #endif
 #if !defined(DMLX_KV_PAGED_HD) || DMLX_KV_PAGED_HD == 512
 INST_PAGED_PREFILL_MPP(dmlx_kv_paged_prefill_mpp_bf16_512,      512u, bfloat, false);
+INST_PAGED_PREFILL_MPP(dmlx_kv_paged_prefill_mpp_f16_512,       512u, half,   false);
 INST_PAGED_PREFILL_MPP(dmlx_kv_paged_prefill_mpp_bf16_gate_512, 512u, bfloat, true);
 INST_PAGED_PREFILL_MPP(dmlx_kv_paged_prefill_mpp_f16_gate_512,  512u, half,   true);
 #endif
