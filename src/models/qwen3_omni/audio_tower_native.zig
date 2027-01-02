@@ -248,7 +248,34 @@ pub const AudioTowerNative = struct {
             .proj1 = proj1,
             .proj2 = proj2,
         };
+        self.promoteReadOnlyWeightsToPrivate();
         return self;
+    }
+
+    fn promoteReadOnlyWeightsToPrivate(self: *AudioTowerNative) void {
+        var list: std.ArrayListUnmanaged(*Buf) = .empty;
+        defer list.deinit(self.allocator);
+        list.append(self.allocator, &self.conv2d1.w) catch return;
+        list.append(self.allocator, &self.conv2d1.b) catch return;
+        list.append(self.allocator, &self.conv2d2.w) catch return;
+        list.append(self.allocator, &self.conv2d2.b) catch return;
+        list.append(self.allocator, &self.conv2d3.w) catch return;
+        list.append(self.allocator, &self.conv2d3.b) catch return;
+        self.conv_out.appendBufs(&list, self.allocator) catch return;
+        for (self.layers) |*layer| {
+            layer.ln1.appendBufs(&list, self.allocator) catch return;
+            layer.q_proj.appendBufs(&list, self.allocator) catch return;
+            layer.k_proj.appendBufs(&list, self.allocator) catch return;
+            layer.v_proj.appendBufs(&list, self.allocator) catch return;
+            layer.out_proj.appendBufs(&list, self.allocator) catch return;
+            layer.ln2.appendBufs(&list, self.allocator) catch return;
+            layer.fc1.appendBufs(&list, self.allocator) catch return;
+            layer.fc2.appendBufs(&list, self.allocator) catch return;
+        }
+        self.ln_post.appendBufs(&list, self.allocator) catch return;
+        self.proj1.appendBufs(&list, self.allocator) catch return;
+        self.proj2.appendBufs(&list, self.allocator) catch return;
+        self.rt.promoteToPrivateBatch(list.items, true);
     }
 
     pub fn deinit(self: *AudioTowerNative) void {
@@ -309,9 +336,9 @@ pub const AudioTowerNative = struct {
         const h3 = (h2 - 1) / 2 + 1;
         const w3 = (w2 - 1) / 2 + 1;
 
-        var b_c1 = try self.rt.allocBuf(num_chunks * h1 * w1 * ds * @sizeOf(f32), false);
+        var b_c1 = try self.rt.allocPrivateBuf(num_chunks * h1 * w1 * ds * @sizeOf(f32), false);
         defer self.rt.freeBuf(&b_c1);
-        var b_c2 = try self.rt.allocBuf(num_chunks * h2 * w2 * ds * @sizeOf(f32), false);
+        var b_c2 = try self.rt.allocPrivateBuf(num_chunks * h2 * w2 * ds * @sizeOf(f32), false);
         defer self.rt.freeBuf(&b_c2);
         var b_c3 = try self.rt.allocBuf(num_chunks * h3 * w3 * ds * @sizeOf(f32), false);
         defer self.rt.freeBuf(&b_c3);
@@ -376,21 +403,21 @@ pub const AudioTowerNative = struct {
         // Allocate Transformer Encoder scratch buffers
         const ffn_dim = self.cfg.encoder_ffn_dim;
         const out_dim = self.cfg.output_dim;
-        var b_h = try self.rt.allocBuf(total_tokens * d_model * @sizeOf(f32), false);
+        var b_h = try self.rt.allocPrivateBuf(total_tokens * d_model * @sizeOf(f32), false);
         defer self.rt.freeBuf(&b_h);
-        var b_norm = try self.rt.allocBuf(total_tokens * d_model * @sizeOf(f32), false);
+        var b_norm = try self.rt.allocPrivateBuf(total_tokens * d_model * @sizeOf(f32), false);
         defer self.rt.freeBuf(&b_norm);
-        var b_q = try self.rt.allocBuf(total_tokens * d_model * @sizeOf(f32), false);
+        var b_q = try self.rt.allocPrivateBuf(total_tokens * d_model * @sizeOf(f32), false);
         defer self.rt.freeBuf(&b_q);
-        var b_k = try self.rt.allocBuf(total_tokens * d_model * @sizeOf(f32), false);
+        var b_k = try self.rt.allocPrivateBuf(total_tokens * d_model * @sizeOf(f32), false);
         defer self.rt.freeBuf(&b_k);
-        var b_v = try self.rt.allocBuf(total_tokens * d_model * @sizeOf(f32), false);
+        var b_v = try self.rt.allocPrivateBuf(total_tokens * d_model * @sizeOf(f32), false);
         defer self.rt.freeBuf(&b_v);
-        var b_attn = try self.rt.allocBuf(total_tokens * d_model * @sizeOf(f32), false);
+        var b_attn = try self.rt.allocPrivateBuf(total_tokens * d_model * @sizeOf(f32), false);
         defer self.rt.freeBuf(&b_attn);
-        var b_ffn = try self.rt.allocBuf(total_tokens * ffn_dim * @sizeOf(f32), false);
+        var b_ffn = try self.rt.allocPrivateBuf(total_tokens * ffn_dim * @sizeOf(f32), false);
         defer self.rt.freeBuf(&b_ffn);
-        var b_p1 = try self.rt.allocBuf(total_tokens * d_model * @sizeOf(f32), false);
+        var b_p1 = try self.rt.allocPrivateBuf(total_tokens * d_model * @sizeOf(f32), false);
         defer self.rt.freeBuf(&b_p1);
         var b_out = try self.rt.allocBuf(total_tokens * out_dim * @sizeOf(f32), false);
         defer self.rt.freeBuf(&b_out);
@@ -412,23 +439,69 @@ pub const AudioTowerNative = struct {
             try self.mm.add(&b_h, &b_pos, &b_h, n_i32 * d_i32);
 
             for (self.layers) |*layer| {
-                try self.mm.layerNorm(&b_h, &layer.ln1.w, &layer.ln1.b, &b_norm, n_i32, d_i32, 1e-5, layer.ln1.is_bf16);
-                try layer.q_proj.apply(&self.mm, &b_norm, &b_q, n_i32, false);
-                try layer.k_proj.apply(&self.mm, &b_norm, &b_k, n_i32, false);
-                try layer.v_proj.apply(&self.mm, &b_norm, &b_v, n_i32, false);
+                const qkv_bf16_in = self.mm.canUseMpp(n_i32, layer.q_proj.n, d_i32, layer.q_proj.is_bf16) and
+                    self.mm.canUseMpp(n_i32, layer.k_proj.n, d_i32, layer.k_proj.is_bf16) and
+                    self.mm.canUseMpp(n_i32, layer.v_proj.n, d_i32, layer.v_proj.is_bf16);
+                if (qkv_bf16_in) {
+                    try self.mm.layerNormBf16(&b_h, &layer.ln1.w, &layer.ln1.b, &b_norm, n_i32, d_i32, 1e-5, layer.ln1.is_bf16);
+                    try layer.q_proj.applyBf16In(&self.mm, &b_norm, &b_q, n_i32, false, .none);
+                    try layer.k_proj.applyBf16In(&self.mm, &b_norm, &b_k, n_i32, false, .none);
+                    try layer.v_proj.applyBf16In(&self.mm, &b_norm, &b_v, n_i32, false, .none);
+                } else {
+                    try self.mm.layerNorm(&b_h, &layer.ln1.w, &layer.ln1.b, &b_norm, n_i32, d_i32, 1e-5, layer.ln1.is_bf16);
+                    try layer.q_proj.apply(&self.mm, &b_norm, &b_q, n_i32, false);
+                    try layer.k_proj.apply(&self.mm, &b_norm, &b_k, n_i32, false);
+                    try layer.v_proj.apply(&self.mm, &b_norm, &b_v, n_i32, false);
+                }
                 try self.mm.mha(&b_q, &b_k, &b_v, &b_attn, n_i32, nh, nh, hd, scale, window_aftercnn, null, 0);
                 try layer.out_proj.apply(&self.mm, &b_attn, &b_h, n_i32, true);
 
-                try self.mm.layerNorm(&b_h, &layer.ln2.w, &layer.ln2.b, &b_norm, n_i32, d_i32, 1e-5, layer.ln2.is_bf16);
-                try layer.fc1.apply(&self.mm, &b_norm, &b_ffn, n_i32, false);
-                try self.mm.act(&b_ffn, &b_ffn, n_i32 * @as(i32, @intCast(ffn_dim)), .gelu_exact);
-                try layer.fc2.apply(&self.mm, &b_ffn, &b_h, n_i32, true);
+                try self.mm.layerNormMlp(
+                    &b_h,
+                    &layer.ln2.w,
+                    &layer.ln2.b,
+                    &b_norm,
+                    &layer.fc1.w,
+                    if (layer.fc1.has_bias) &layer.fc1.b else null,
+                    &b_ffn,
+                    &layer.fc2.w,
+                    if (layer.fc2.has_bias) &layer.fc2.b else null,
+                    &b_h,
+                    n_i32,
+                    d_i32,
+                    @intCast(ffn_dim),
+                    d_i32,
+                    1e-5,
+                    layer.ln2.is_bf16,
+                    layer.fc1.is_bf16,
+                    layer.fc2.is_bf16,
+                    .gelu_exact,
+                    true,
+                );
             }
 
-            try self.mm.layerNorm(&b_h, &self.ln_post.w, &self.ln_post.b, &b_norm, n_i32, d_i32, 1e-5, self.ln_post.is_bf16);
-            try self.proj1.apply(&self.mm, &b_norm, &b_p1, n_i32, false);
-            try self.mm.act(&b_p1, &b_p1, n_i32 * d_i32, .gelu_exact);
-            try self.proj2.apply(&self.mm, &b_p1, &b_out, n_i32, false);
+            try self.mm.layerNormMlp(
+                &b_h,
+                &self.ln_post.w,
+                &self.ln_post.b,
+                &b_norm,
+                &self.proj1.w,
+                if (self.proj1.has_bias) &self.proj1.b else null,
+                &b_p1,
+                &self.proj2.w,
+                if (self.proj2.has_bias) &self.proj2.b else null,
+                &b_out,
+                n_i32,
+                d_i32,
+                d_i32,
+                @intCast(out_dim),
+                1e-5,
+                self.ln_post.is_bf16,
+                self.proj1.is_bf16,
+                self.proj2.is_bf16,
+                .gelu_exact,
+                false,
+            );
             try self.mm.commitAndWait();
             mm_committed = true;
         }

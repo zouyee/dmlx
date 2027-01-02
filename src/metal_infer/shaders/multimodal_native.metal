@@ -25,7 +25,25 @@ static inline float mm_silu(float x) {
     return x * ex / (1.0f + ex);
 }
 
-// 32x32 tiled simdgroup GEMM: Y[M, N] = X[M, K] @ W[N, K]^T (+ bias) (+ Y if add_res)
+static inline float mm_apply_act(float x, int32_t act_kind) {
+    if (act_kind == 0) return x;
+    if (act_kind == 1) return mm_gelu_exact(x);
+    if (act_kind == 2) return mm_gelu_tanh(x);
+    if (act_kind == 3) return mm_silu(x);
+    return x > 0.0f ? x : 0.0f;
+}
+
+static inline uint mm_mma_fm(uint lane) {
+    const uint qid = lane >> 2u;
+    return (qid & 4u) | ((lane >> 1u) & 3u);
+}
+
+static inline uint mm_mma_fn(uint lane) {
+    const uint qid = lane >> 2u;
+    return ((qid & 2u) << 1u) | ((lane & 1u) << 1u);
+}
+
+// 32x32 tiled simdgroup GEMM: Y[M, N] = X[M, K] @ W[N, K]^T (+ bias) (+ act) (+ Y if add_res)
 // 4 simdgroups (128 threads), arranged 2x2; each simdgroup computes a 16x16 tile (2x2 of 8x8).
 struct GemmParams {
     int32_t M;
@@ -34,6 +52,7 @@ struct GemmParams {
     int32_t has_bias;
     int32_t w_is_bf16;
     int32_t add_res;
+    int32_t act_kind; // 0=none, 1=gelu_exact, 2=gelu_tanh, 3=silu, 4=relu
 };
 
 static inline void mm_mma_step(
@@ -65,6 +84,24 @@ static inline void mm_mma_tg_k16(
 }
 
 // Direct register-to-device epilogue (avoids 4.2 KiB tg.Cs staging and final barrier).
+// Reads acc[0..1][0..1] with compile-time constant indices so Metal AIR never emits
+// dynamic indexing into simdgroup_matrix registers when act_kind expands the epilogue.
+static inline void mm_epilogue_store(
+    float v,
+    device const bfloat* Bbf,
+    device const float* Bf,
+    device float* Y,
+    constant GemmParams& p,
+    int32_t gm, int32_t gn
+) {
+    if (gn >= p.N) return;
+    if (p.has_bias) v += p.w_is_bf16 ? float(Bbf[gn]) : Bf[gn];
+    if (p.act_kind != 0) v = mm_apply_act(v, p.act_kind);
+    const size_t yidx = (size_t)gm * (size_t)p.N + (size_t)gn;
+    if (p.add_res) v += Y[yidx];
+    Y[yidx] = v;
+}
+
 static inline void mm_reg_epilogue(
     thread simdgroup_float8x8 acc[2][2],
     device const uchar* Braw,
@@ -73,30 +110,36 @@ static inline void mm_reg_epilogue(
     int32_t bm, int32_t bn,
     uint sg_r, uint sg_c, uint lane
 ) {
-    const uint qid = lane >> 2u;
-    const uint fm = (qid & 4u) | ((lane >> 1u) & 3u);
-    const uint fn = ((qid & 2u) << 1u) | ((lane & 1u) << 1u);
+    const uint fm = mm_mma_fm(lane);
+    const uint fn = mm_mma_fn(lane);
     device const bfloat* Bbf = (device const bfloat*)Braw;
     device const float*  Bf  = (device const float*)Braw;
-    #pragma unroll
-    for (uint i = 0u; i < 2u; ++i) {
-        const int32_t gm = bm + int32_t(sg_r + i * 8u + fm);
-        if (gm >= p.M) continue;
-        #pragma unroll
-        for (uint j = 0u; j < 2u; ++j) {
-            const int32_t gn0 = bn + int32_t(sg_c + j * 8u + fn);
-            #pragma unroll
-            for (uint e = 0u; e < 2u; ++e) {
-                const int32_t gn = gn0 + int32_t(e);
-                if (gn < p.N) {
-                    float v = acc[i][j].thread_elements()[e];
-                    if (p.has_bias) v += p.w_is_bf16 ? float(Bbf[gn]) : Bf[gn];
-                    const size_t yidx = (size_t)gm * (size_t)p.N + (size_t)gn;
-                    if (p.add_res) v += Y[yidx];
-                    Y[yidx] = v;
-                }
-            }
-        }
+
+    const float v00_0 = acc[0][0].thread_elements()[0];
+    const float v00_1 = acc[0][0].thread_elements()[1];
+    const float v01_0 = acc[0][1].thread_elements()[0];
+    const float v01_1 = acc[0][1].thread_elements()[1];
+    const float v10_0 = acc[1][0].thread_elements()[0];
+    const float v10_1 = acc[1][0].thread_elements()[1];
+    const float v11_0 = acc[1][1].thread_elements()[0];
+    const float v11_1 = acc[1][1].thread_elements()[1];
+
+    const int32_t gm0 = bm + int32_t(sg_r + fm);
+    const int32_t gm1 = gm0 + 8;
+    const int32_t gn0 = bn + int32_t(sg_c + fn);
+    const int32_t gn1 = gn0 + 8;
+
+    if (gm0 < p.M) {
+        mm_epilogue_store(v00_0, Bbf, Bf, Y, p, gm0, gn0);
+        mm_epilogue_store(v00_1, Bbf, Bf, Y, p, gm0, gn0 + 1);
+        mm_epilogue_store(v01_0, Bbf, Bf, Y, p, gm0, gn1);
+        mm_epilogue_store(v01_1, Bbf, Bf, Y, p, gm0, gn1 + 1);
+    }
+    if (gm1 < p.M) {
+        mm_epilogue_store(v10_0, Bbf, Bf, Y, p, gm1, gn0);
+        mm_epilogue_store(v10_1, Bbf, Bf, Y, p, gm1, gn0 + 1);
+        mm_epilogue_store(v11_0, Bbf, Bf, Y, p, gm1, gn1);
+        mm_epilogue_store(v11_1, Bbf, Bf, Y, p, gm1, gn1 + 1);
     }
 }
 
@@ -239,24 +282,37 @@ struct NormParams {
     int32_t centered;
 };
 
-kernel void mm_layernorm(
-    device const float*  X    [[buffer(0)]],
-    device const uchar*  Wraw [[buffer(1)]],
-    device const uchar*  Braw [[buffer(2)]],
-    device float*        Y    [[buffer(3)]],
-    constant NormParams& p    [[buffer(4)]],
-    uint row                  [[threadgroup_position_in_grid]],
-    uint tid                  [[thread_index_in_threadgroup]],
-    uint tgs                  [[threads_per_threadgroup]]
+static inline void mm_norm_store(device float* yr, int32_t i, float v) {
+    yr[i] = v;
+}
+
+static inline void mm_norm_store(device bfloat* yr, int32_t i, float v) {
+    yr[i] = bfloat(v);
+}
+
+static inline void mm_norm_store(device half* yr, int32_t i, float v) {
+    yr[i] = half(clamp(v, -65504.0f, 65504.0f));
+}
+
+template <typename OutT>
+static inline void mm_layernorm_impl(
+    device const float*  X,
+    device const uchar*  Wraw,
+    device const uchar*  Braw,
+    device OutT*         Y,
+    constant NormParams& p,
+    uint row,
+    uint tid,
+    uint tgs,
+    threadgroup float*   red
 ) {
     if (int32_t(row) >= p.M) return;
     device const float* xr = X + (size_t)row * p.D;
-    device float*       yr = Y + (size_t)row * p.D;
+    device OutT*        yr = Y + (size_t)row * p.D;
 
     float sum = 0.0f;
     for (int32_t i = int32_t(tid); i < p.D; i += int32_t(tgs)) sum += xr[i];
     const uint n_sg = (tgs + 31u) >> 5u;
-    threadgroup float red[8];
     float sg_val = simd_sum(sum);
     if ((tid & 31u) == 0u) red[tid >> 5u] = sg_val;
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -291,27 +347,70 @@ kernel void mm_layernorm(
     for (int32_t i = int32_t(tid); i < p.D; i += int32_t(tgs)) {
         float w = p.wb_is_bf16 ? float(Wbf[i]) : Wf[i];
         float b = p.has_bias ? (p.wb_is_bf16 ? float(Bbf[i]) : Bf[i]) : 0.0f;
-        yr[i] = (xr[i] - mean) * inv_std * w + b;
+        mm_norm_store(yr, i, (xr[i] - mean) * inv_std * w + b);
     }
 }
 
-kernel void mm_rmsnorm(
+kernel void mm_layernorm(
     device const float*  X    [[buffer(0)]],
     device const uchar*  Wraw [[buffer(1)]],
-    device float*        Y    [[buffer(2)]],
-    constant NormParams& p    [[buffer(3)]],
+    device const uchar*  Braw [[buffer(2)]],
+    device float*        Y    [[buffer(3)]],
+    constant NormParams& p    [[buffer(4)]],
     uint row                  [[threadgroup_position_in_grid]],
     uint tid                  [[thread_index_in_threadgroup]],
     uint tgs                  [[threads_per_threadgroup]]
 ) {
+    threadgroup float red[8];
+    mm_layernorm_impl<float>(X, Wraw, Braw, Y, p, row, tid, tgs, red);
+}
+
+kernel void mm_layernorm_bf16(
+    device const float*  X    [[buffer(0)]],
+    device const uchar*  Wraw [[buffer(1)]],
+    device const uchar*  Braw [[buffer(2)]],
+    device bfloat*       Y    [[buffer(3)]],
+    constant NormParams& p    [[buffer(4)]],
+    uint row                  [[threadgroup_position_in_grid]],
+    uint tid                  [[thread_index_in_threadgroup]],
+    uint tgs                  [[threads_per_threadgroup]]
+) {
+    threadgroup float red[8];
+    mm_layernorm_impl<bfloat>(X, Wraw, Braw, Y, p, row, tid, tgs, red);
+}
+
+kernel void mm_layernorm_f16(
+    device const float*  X    [[buffer(0)]],
+    device const uchar*  Wraw [[buffer(1)]],
+    device const uchar*  Braw [[buffer(2)]],
+    device half*         Y    [[buffer(3)]],
+    constant NormParams& p    [[buffer(4)]],
+    uint row                  [[threadgroup_position_in_grid]],
+    uint tid                  [[thread_index_in_threadgroup]],
+    uint tgs                  [[threads_per_threadgroup]]
+) {
+    threadgroup float red[8];
+    mm_layernorm_impl<half>(X, Wraw, Braw, Y, p, row, tid, tgs, red);
+}
+
+template <typename OutT>
+static inline void mm_rmsnorm_impl(
+    device const float*  X,
+    device const uchar*  Wraw,
+    device OutT*         Y,
+    constant NormParams& p,
+    uint row,
+    uint tid,
+    uint tgs,
+    threadgroup float*   red
+) {
     if (int32_t(row) >= p.M) return;
     device const float* xr = X + (size_t)row * p.D;
-    device float*       yr = Y + (size_t)row * p.D;
+    device OutT*        yr = Y + (size_t)row * p.D;
 
     float sq = 0.0f;
     for (int32_t i = int32_t(tid); i < p.D; i += int32_t(tgs)) sq += xr[i] * xr[i];
     const uint n_sg = (tgs + 31u) >> 5u;
-    threadgroup float red[8];
     float sg_sq = simd_sum(sq);
     if ((tid & 31u) == 0u) red[tid >> 5u] = sg_sq;
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -331,8 +430,34 @@ kernel void mm_rmsnorm(
             w = p.wb_is_bf16 ? float(Wbf[i]) : Wf[i];
             if (p.centered) w += 1.0f;
         }
-        yr[i] = xr[i] * inv_rms * w;
+        mm_norm_store(yr, i, xr[i] * inv_rms * w);
     }
+}
+
+kernel void mm_rmsnorm(
+    device const float*  X    [[buffer(0)]],
+    device const uchar*  Wraw [[buffer(1)]],
+    device float*        Y    [[buffer(2)]],
+    constant NormParams& p    [[buffer(3)]],
+    uint row                  [[threadgroup_position_in_grid]],
+    uint tid                  [[thread_index_in_threadgroup]],
+    uint tgs                  [[threads_per_threadgroup]]
+) {
+    threadgroup float red[8];
+    mm_rmsnorm_impl<float>(X, Wraw, Y, p, row, tid, tgs, red);
+}
+
+kernel void mm_rmsnorm_bf16(
+    device const float*  X    [[buffer(0)]],
+    device const uchar*  Wraw [[buffer(1)]],
+    device bfloat*       Y    [[buffer(2)]],
+    constant NormParams& p    [[buffer(3)]],
+    uint row                  [[threadgroup_position_in_grid]],
+    uint tid                  [[thread_index_in_threadgroup]],
+    uint tgs                  [[threads_per_threadgroup]]
+) {
+    threadgroup float red[8];
+    mm_rmsnorm_impl<bfloat>(X, Wraw, Y, p, row, tid, tgs, red);
 }
 
 kernel void mm_act(
@@ -346,7 +471,8 @@ kernel void mm_act(
     float x = X[gid];
     if (kind == 0) Y[gid] = mm_gelu_exact(x);
     else if (kind == 1) Y[gid] = mm_gelu_tanh(x);
-    else Y[gid] = mm_silu(x);
+    else if (kind == 2) Y[gid] = mm_silu(x);
+    else Y[gid] = max(x, 0.0f);
 }
 
 kernel void mm_geglu(
@@ -572,6 +698,180 @@ kernel void mm_mha(
         int32_t d = int32_t(lane) + it * 32;
         if (d < p.head_dim) o_ptr[d] = ov[it] * inv_l;
     }
+}
+
+// FlashAttention-2 tiled FP32 simdgroup-MMA kernel for full bidirectional attention
+// (BQ=32 across 4 simdgroups, BK=16 in TG memory, zero stack spills via compile-time DT).
+template <uint DT>
+static inline void mm_mha_flash_impl(
+    device const float*   Q,
+    device const float*   K,
+    device const float*   V,
+    device float*         O,
+    constant MhaParams&   p,
+    threadgroup float*    ks,
+    threadgroup float*    vs,
+    uint2 tgid, uint tid, uint sgid, uint lane
+) {
+    constexpr uint BQ = 32u;
+    constexpr uint BK = 16u;
+    constexpr uint D_PAD = DT * 8u;
+    constexpr uint LDK = D_PAD + 4u;
+
+    const int32_t h = int32_t(tgid.x);
+    const int32_t row0_tg = int32_t(tgid.y * BQ);
+    if (h >= p.num_heads || row0_tg >= p.N) return;
+
+    const int32_t kvh = (h * p.num_kv_heads) / p.num_heads;
+    const uint fm = mm_mma_fm(lane);
+    const uint fn = mm_mma_fn(lane);
+    const int32_t row = row0_tg + int32_t(sgid * 8u + fm);
+    const bool row_ok = (row < p.N);
+
+    simdgroup_float8x8 q_tile[DT];
+    simdgroup_float8x8 o_tile[DT];
+    const device float* q_row = row_ok ? (Q + ((size_t)row * (size_t)p.num_heads + (size_t)h) * (size_t)p.head_dim) : Q;
+    #pragma clang loop unroll(full)
+    for (uint d = 0u; d < DT; ++d) {
+        const int32_t c0 = int32_t(d * 8u + fn);
+        q_tile[d] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        o_tile[d] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        if (row_ok) {
+            q_tile[d].thread_elements()[0] = (c0 < p.head_dim) ? q_row[c0] : 0.0f;
+            q_tile[d].thread_elements()[1] = (c0 + 1 < p.head_dim) ? q_row[c0 + 1] : 0.0f;
+        }
+    }
+
+    float m_i = -INFINITY;
+    float l_i = 0.0f;
+
+    const uint total_kv_elems = BK * D_PAD;
+    for (int32_t k0 = 0; k0 < p.N; k0 += int32_t(BK)) {
+        for (uint idx = tid; idx < total_kv_elems; idx += 128u) {
+            const uint kr = idx / D_PAD;
+            const uint kc = idx - kr * D_PAD;
+            const int32_t kn = k0 + int32_t(kr);
+            if (kn < p.N && int32_t(kc) < p.head_dim) {
+                const size_t base = ((size_t)kn * (size_t)p.num_kv_heads + (size_t)kvh) * (size_t)p.head_dim + (size_t)kc;
+                ks[kr * LDK + kc] = K[base];
+                vs[kr * LDK + kc] = V[base];
+            } else {
+                ks[kr * LDK + kc] = 0.0f;
+                vs[kr * LDK + kc] = 0.0f;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        simdgroup_float8x8 sf0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        simdgroup_float8x8 sf1 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        #pragma clang loop unroll(full)
+        for (uint d = 0u; d < DT; ++d) {
+            simdgroup_float8x8 kb0, kb1;
+            simdgroup_load(kb0, ks + 0u * LDK + d * 8u, LDK, ulong2(0), true);
+            simdgroup_load(kb1, ks + 8u * LDK + d * 8u, LDK, ulong2(0), true);
+            simdgroup_multiply_accumulate(sf0, q_tile[d], kb0, sf0);
+            simdgroup_multiply_accumulate(sf1, q_tile[d], kb1, sf1);
+        }
+
+        const int32_t c00 = k0 + int32_t(fn);
+        const int32_t c01 = c00 + 1;
+        const int32_t c10 = k0 + 8 + int32_t(fn);
+        const int32_t c11 = c10 + 1;
+        const float s00 = (c00 < p.N) ? (sf0.thread_elements()[0] * p.scale) : -INFINITY;
+        const float s01 = (c01 < p.N) ? (sf0.thread_elements()[1] * p.scale) : -INFINITY;
+        const float s10 = (c10 < p.N) ? (sf1.thread_elements()[0] * p.scale) : -INFINITY;
+        const float s11 = (c11 < p.N) ? (sf1.thread_elements()[1] * p.scale) : -INFINITY;
+
+        float rmax = max(max(s00, s01), max(s10, s11));
+        rmax = max(rmax, simd_shuffle_xor(rmax, 1u));
+        rmax = max(rmax, simd_shuffle_xor(rmax, 8u));
+
+        const float m_new = max(m_i, rmax);
+        const float alpha = (m_i > -1e30f) ? exp(m_i - m_new) : 0.0f;
+        l_i *= alpha;
+        #pragma clang loop unroll(full)
+        for (uint d = 0u; d < DT; ++d) {
+            o_tile[d].thread_elements()[0] *= alpha;
+            o_tile[d].thread_elements()[1] *= alpha;
+        }
+
+        const float p00 = (c00 < p.N) ? exp(s00 - m_new) : 0.0f;
+        const float p01 = (c01 < p.N) ? exp(s01 - m_new) : 0.0f;
+        const float p10 = (c10 < p.N) ? exp(s10 - m_new) : 0.0f;
+        const float p11 = (c11 < p.N) ? exp(s11 - m_new) : 0.0f;
+
+        float rsum = (p00 + p01) + (p10 + p11);
+        rsum += simd_shuffle_xor(rsum, 1u);
+        rsum += simd_shuffle_xor(rsum, 8u);
+        l_i += rsum;
+        m_i = m_new;
+
+        simdgroup_float8x8 pf0, pf1;
+        pf0.thread_elements()[0] = p00;
+        pf0.thread_elements()[1] = p01;
+        pf1.thread_elements()[0] = p10;
+        pf1.thread_elements()[1] = p11;
+
+        #pragma clang loop unroll(full)
+        for (uint d = 0u; d < DT; ++d) {
+            simdgroup_float8x8 vb0, vb1;
+            simdgroup_load(vb0, vs + 0u * LDK + d * 8u, LDK);
+            simdgroup_load(vb1, vs + 8u * LDK + d * 8u, LDK);
+            simdgroup_multiply_accumulate(o_tile[d], pf0, vb0, o_tile[d]);
+            simdgroup_multiply_accumulate(o_tile[d], pf1, vb1, o_tile[d]);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    if (row_ok) {
+        const float inv_l = (l_i > 0.0f) ? (1.0f / l_i) : 0.0f;
+        device float* o_row = O + ((size_t)row * (size_t)p.num_heads + (size_t)h) * (size_t)p.head_dim;
+        #pragma clang loop unroll(full)
+        for (uint d = 0u; d < DT; ++d) {
+            const int32_t c0 = int32_t(d * 8u + fn);
+            if (c0 < p.head_dim) o_row[c0] = o_tile[d].thread_elements()[0] * inv_l;
+            if (c0 + 1 < p.head_dim) o_row[c0 + 1] = o_tile[d].thread_elements()[1] * inv_l;
+        }
+    }
+}
+
+kernel void mm_mha_flash_d64(
+    device const float* Q [[buffer(0)]], device const float* K [[buffer(1)]],
+    device const float* V [[buffer(2)]], device float* O [[buffer(3)]],
+    device const int32_t* cu [[buffer(4)]], constant MhaParams& p [[buffer(5)]],
+    uint2 tgid [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+    uint sgid [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]
+) {
+    (void)cu;
+    threadgroup float ks[16u * 68u];
+    threadgroup float vs[16u * 68u];
+    mm_mha_flash_impl<8u>(Q, K, V, O, p, ks, vs, tgid, tid, sgid, lane);
+}
+
+kernel void mm_mha_flash_d72(
+    device const float* Q [[buffer(0)]], device const float* K [[buffer(1)]],
+    device const float* V [[buffer(2)]], device float* O [[buffer(3)]],
+    device const int32_t* cu [[buffer(4)]], constant MhaParams& p [[buffer(5)]],
+    uint2 tgid [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+    uint sgid [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]
+) {
+    (void)cu;
+    threadgroup float ks[16u * 76u];
+    threadgroup float vs[16u * 76u];
+    mm_mha_flash_impl<9u>(Q, K, V, O, p, ks, vs, tgid, tid, sgid, lane);
+}
+
+kernel void mm_mha_flash_d128(
+    device const float* Q [[buffer(0)]], device const float* K [[buffer(1)]],
+    device const float* V [[buffer(2)]], device float* O [[buffer(3)]],
+    device const int32_t* cu [[buffer(4)]], constant MhaParams& p [[buffer(5)]],
+    uint2 tgid [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+    uint sgid [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]
+) {
+    (void)cu;
+    threadgroup float ks[16u * 132u];
+    threadgroup float vs[16u * 132u];
+    mm_mha_flash_impl<16u>(Q, K, V, O, p, ks, vs, tgid, tid, sgid, lane);
 }
 
 struct Conv2dParams {

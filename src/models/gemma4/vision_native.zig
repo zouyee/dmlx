@@ -375,7 +375,31 @@ pub const Gemma4VisionNative = struct {
             .std_scale_f32 = std_scale_f32,
             .embed_proj = embed_proj,
         };
+        self.promoteReadOnlyWeightsToPrivate();
         return self;
+    }
+
+    fn promoteReadOnlyWeightsToPrivate(self: *Gemma4VisionNative) void {
+        var list: std.ArrayListUnmanaged(*Buf) = .empty;
+        defer list.deinit(self.allocator);
+        self.patch_emb.appendBufs(&list, self.allocator) catch return;
+        for (self.layers) |*blk| {
+            blk.input_ln.appendBufs(&list, self.allocator) catch return;
+            blk.post_attn_ln.appendBufs(&list, self.allocator) catch return;
+            blk.pre_ffn_ln.appendBufs(&list, self.allocator) catch return;
+            blk.post_ffn_ln.appendBufs(&list, self.allocator) catch return;
+            blk.q_norm.appendBufs(&list, self.allocator) catch return;
+            blk.k_norm.appendBufs(&list, self.allocator) catch return;
+            blk.q_proj.appendBufs(&list, self.allocator) catch return;
+            blk.k_proj.appendBufs(&list, self.allocator) catch return;
+            blk.v_proj.appendBufs(&list, self.allocator) catch return;
+            blk.o_proj.appendBufs(&list, self.allocator) catch return;
+            blk.gate_proj.appendBufs(&list, self.allocator) catch return;
+            blk.up_proj.appendBufs(&list, self.allocator) catch return;
+            blk.down_proj.appendBufs(&list, self.allocator) catch return;
+        }
+        self.embed_proj.appendBufs(&list, self.allocator) catch return;
+        self.rt.promoteToPrivateBatch(list.items, true);
     }
 
     pub fn deinit(self: *Gemma4VisionNative) void {
@@ -430,27 +454,21 @@ pub const Gemma4VisionNative = struct {
             self.cfg.rope_theta,
         );
 
-        var b_cu = try self.rt.allocBuf(2 * @sizeOf(i32), false);
-        defer self.rt.freeBuf(&b_cu);
-        const cu_ptr: [*]i32 = @ptrCast(@alignCast(b_cu.ptr().?));
-        cu_ptr[0] = 0;
-        cu_ptr[1] = @intCast(N);
-
-        var b_norm = try self.rt.allocBuf(N * H * @sizeOf(f32), false);
+        var b_norm = try self.rt.allocPrivateBuf(N * H * @sizeOf(f32), false);
         defer self.rt.freeBuf(&b_norm);
-        var b_branch = try self.rt.allocBuf(N * H * @sizeOf(f32), false);
+        var b_branch = try self.rt.allocPrivateBuf(N * H * @sizeOf(f32), false);
         defer self.rt.freeBuf(&b_branch);
-        var b_q = try self.rt.allocBuf(N * nh * hd * @sizeOf(f32), false);
+        var b_q = try self.rt.allocPrivateBuf(N * nh * hd * @sizeOf(f32), false);
         defer self.rt.freeBuf(&b_q);
-        var b_k = try self.rt.allocBuf(N * nkv * hd * @sizeOf(f32), false);
+        var b_k = try self.rt.allocPrivateBuf(N * nkv * hd * @sizeOf(f32), false);
         defer self.rt.freeBuf(&b_k);
-        var b_v = try self.rt.allocBuf(N * nkv * hd * @sizeOf(f32), false);
+        var b_v = try self.rt.allocPrivateBuf(N * nkv * hd * @sizeOf(f32), false);
         defer self.rt.freeBuf(&b_v);
-        var b_attn = try self.rt.allocBuf(N * nh * hd * @sizeOf(f32), false);
+        var b_attn = try self.rt.allocPrivateBuf(N * nh * hd * @sizeOf(f32), false);
         defer self.rt.freeBuf(&b_attn);
-        var b_ffn_g = try self.rt.allocBuf(N * I * @sizeOf(f32), false);
+        var b_ffn_g = try self.rt.allocPrivateBuf(N * I * @sizeOf(f32), false);
         defer self.rt.freeBuf(&b_ffn_g);
-        var b_ffn_u = try self.rt.allocBuf(N * I * @sizeOf(f32), false);
+        var b_ffn_u = try self.rt.allocPrivateBuf(N * I * @sizeOf(f32), false);
         defer self.rt.freeBuf(&b_ffn_u);
 
         const n_i32: i32 = @intCast(N);
@@ -469,10 +487,20 @@ pub const Gemma4VisionNative = struct {
             try self.mm.add(&b_h, &b_pos, &b_h, n_i32 * h_i32);
 
             for (self.layers) |*blk| {
-                try self.mm.rmsNorm(&b_h, &blk.input_ln.w, &b_norm, n_i32, h_i32, eps, blk.input_ln.is_bf16, false);
-                try blk.q_proj.apply(&self.mm, &b_norm, &b_q, n_i32, false);
-                try blk.k_proj.apply(&self.mm, &b_norm, &b_k, n_i32, false);
-                try blk.v_proj.apply(&self.mm, &b_norm, &b_v, n_i32, false);
+                const qkv_bf16_in = self.mm.canUseMpp(n_i32, blk.q_proj.n, h_i32, blk.q_proj.is_bf16) and
+                    self.mm.canUseMpp(n_i32, blk.k_proj.n, h_i32, blk.k_proj.is_bf16) and
+                    self.mm.canUseMpp(n_i32, blk.v_proj.n, h_i32, blk.v_proj.is_bf16);
+                if (qkv_bf16_in) {
+                    try self.mm.rmsNormBf16(&b_h, &blk.input_ln.w, &b_norm, n_i32, h_i32, eps, blk.input_ln.is_bf16, false);
+                    try blk.q_proj.applyBf16In(&self.mm, &b_norm, &b_q, n_i32, false, .none);
+                    try blk.k_proj.applyBf16In(&self.mm, &b_norm, &b_k, n_i32, false, .none);
+                    try blk.v_proj.applyBf16In(&self.mm, &b_norm, &b_v, n_i32, false, .none);
+                } else {
+                    try self.mm.rmsNorm(&b_h, &blk.input_ln.w, &b_norm, n_i32, h_i32, eps, blk.input_ln.is_bf16, false);
+                    try blk.q_proj.apply(&self.mm, &b_norm, &b_q, n_i32, false);
+                    try blk.k_proj.apply(&self.mm, &b_norm, &b_k, n_i32, false);
+                    try blk.v_proj.apply(&self.mm, &b_norm, &b_v, n_i32, false);
+                }
 
                 try self.mm.rmsNorm(&b_q, &blk.q_norm.w, &b_q, n_i32 * nh_i32, hd_i32, eps, blk.q_norm.is_bf16, false);
                 try self.mm.rmsNorm(&b_k, &blk.k_norm.w, &b_k, n_i32 * nkv_i32, hd_i32, eps, blk.k_norm.is_bf16, false);
@@ -481,15 +509,24 @@ pub const Gemma4VisionNative = struct {
                 try self.mm.rope2dSplit(&b_q, &b_cos, &b_sin, n_i32, nh_i32, hd_i32);
                 try self.mm.rope2dSplit(&b_k, &b_cos, &b_sin, n_i32, nkv_i32, hd_i32);
 
-                // Gemma 4 vision attention uses scale = 1.0 and full bidirectional span over all real patches.
-                try self.mm.mha(&b_q, &b_k, &b_v, &b_attn, n_i32, nh_i32, nkv_i32, hd_i32, 1.0, 0, &b_cu, 1);
+                // Gemma 4 vision attention uses scale = 1.0 and full bidirectional span over all real patches
+                // (num_spans = 0 unlocks FlashAttention-2 tiled MMA when N >= 64).
+                try self.mm.mha(&b_q, &b_k, &b_v, &b_attn, n_i32, nh_i32, nkv_i32, hd_i32, 1.0, 0, null, 0);
                 try blk.o_proj.apply(&self.mm, &b_attn, &b_branch, n_i32, false);
                 try self.mm.rmsNorm(&b_branch, &blk.post_attn_ln.w, &b_branch, n_i32, h_i32, eps, blk.post_attn_ln.is_bf16, false);
                 try self.mm.add(&b_h, &b_branch, &b_h, n_i32 * h_i32);
 
-                try self.mm.rmsNorm(&b_h, &blk.pre_ffn_ln.w, &b_norm, n_i32, h_i32, eps, blk.pre_ffn_ln.is_bf16, false);
-                try blk.gate_proj.apply(&self.mm, &b_norm, &b_ffn_g, n_i32, false);
-                try blk.up_proj.apply(&self.mm, &b_norm, &b_ffn_u, n_i32, false);
+                const ffn_bf16_in = self.mm.canUseMpp(n_i32, blk.gate_proj.n, h_i32, blk.gate_proj.is_bf16) and
+                    self.mm.canUseMpp(n_i32, blk.up_proj.n, h_i32, blk.up_proj.is_bf16);
+                if (ffn_bf16_in) {
+                    try self.mm.rmsNormBf16(&b_h, &blk.pre_ffn_ln.w, &b_norm, n_i32, h_i32, eps, blk.pre_ffn_ln.is_bf16, false);
+                    try blk.gate_proj.applyBf16In(&self.mm, &b_norm, &b_ffn_g, n_i32, false, .none);
+                    try blk.up_proj.applyBf16In(&self.mm, &b_norm, &b_ffn_u, n_i32, false, .none);
+                } else {
+                    try self.mm.rmsNorm(&b_h, &blk.pre_ffn_ln.w, &b_norm, n_i32, h_i32, eps, blk.pre_ffn_ln.is_bf16, false);
+                    try blk.gate_proj.apply(&self.mm, &b_norm, &b_ffn_g, n_i32, false);
+                    try blk.up_proj.apply(&self.mm, &b_norm, &b_ffn_u, n_i32, false);
+                }
                 try self.mm.geglu(&b_ffn_g, &b_ffn_u, &b_ffn_g, n_i32 * @as(i32, @intCast(I)));
                 try blk.down_proj.apply(&self.mm, &b_ffn_g, &b_branch, n_i32, false);
                 try self.mm.rmsNorm(&b_branch, &blk.post_ffn_ln.w, &b_branch, n_i32, h_i32, eps, blk.post_ffn_ln.is_bf16, false);
@@ -505,7 +542,7 @@ pub const Gemma4VisionNative = struct {
         const out_len = out_h * out_w;
         var b_pool = try self.rt.allocBuf(out_len * H * @sizeOf(f32), false);
         defer self.rt.freeBuf(&b_pool);
-        var b_pool_norm = try self.rt.allocBuf(out_len * H * @sizeOf(f32), false);
+        var b_pool_norm = try self.rt.allocPrivateBuf(out_len * H * @sizeOf(f32), false);
         defer self.rt.freeBuf(&b_pool_norm);
 
         const h_src: [*]const f32 = @ptrCast(@alignCast(b_h.constPtr().?));
@@ -544,8 +581,14 @@ pub const Gemma4VisionNative = struct {
         {
             var mm_committed = false;
             errdefer if (!mm_committed) self.mm.abort();
-            try self.mm.rmsNormOpt(&b_pool, null, &b_pool_norm, @intCast(out_len), h_i32, eps, false, false);
-            try self.embed_proj.apply(&self.mm, &b_pool_norm, &b_out, @intCast(out_len), false);
+            const out_len_i32: i32 = @intCast(out_len);
+            if (self.mm.canUseMpp(out_len_i32, self.embed_proj.n, h_i32, self.embed_proj.is_bf16)) {
+                try self.mm.rmsNormBf16(&b_pool, null, &b_pool_norm, out_len_i32, h_i32, eps, false, false);
+                try self.embed_proj.applyBf16In(&self.mm, &b_pool_norm, &b_out, out_len_i32, false, .none);
+            } else {
+                try self.mm.rmsNormOpt(&b_pool, null, &b_pool_norm, out_len_i32, h_i32, eps, false, false);
+                try self.embed_proj.apply(&self.mm, &b_pool_norm, &b_out, out_len_i32, false);
+            }
             try self.mm.commitAndWait();
             mm_committed = true;
         }

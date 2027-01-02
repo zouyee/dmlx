@@ -167,7 +167,33 @@ pub const MuseGlimmerVisionNative = struct {
             .vision_proj = vision_proj,
             .ane_backend = ane_backend,
         };
+        self.promoteReadOnlyWeightsToPrivate();
         return self;
+    }
+
+    fn promoteReadOnlyWeightsToPrivate(self: *MuseGlimmerVisionNative) void {
+        var list: std.ArrayListUnmanaged(*Buf) = .empty;
+        defer list.deinit(self.allocator);
+        self.patch_emb.appendBufs(&list, self.allocator) catch return;
+        self.ln_pre.appendBufs(&list, self.allocator) catch return;
+        const keep_mlp_shared = (self.ane_backend != null);
+        for (self.layers) |*blk| {
+            blk.norm1.appendBufs(&list, self.allocator) catch return;
+            blk.norm2.appendBufs(&list, self.allocator) catch return;
+            blk.q_proj.appendBufs(&list, self.allocator) catch return;
+            blk.k_proj.appendBufs(&list, self.allocator) catch return;
+            blk.v_proj.appendBufs(&list, self.allocator) catch return;
+            blk.proj.appendBufs(&list, self.allocator) catch return;
+            if (!keep_mlp_shared) {
+                blk.fc1.appendBufs(&list, self.allocator) catch return;
+                blk.fc2.appendBufs(&list, self.allocator) catch return;
+            }
+        }
+        self.ln_post.appendBufs(&list, self.allocator) catch return;
+        self.adapter_fc1.appendBufs(&list, self.allocator) catch return;
+        self.adapter_fc2.appendBufs(&list, self.allocator) catch return;
+        self.vision_proj.appendBufs(&list, self.allocator) catch return;
+        self.rt.promoteToPrivateBatch(list.items, true);
     }
 
     pub fn deinit(self: *MuseGlimmerVisionNative) void {
@@ -223,23 +249,33 @@ pub const MuseGlimmerVisionNative = struct {
             self.cfg.rope_theta,
         );
 
-        // Per-frame cu_seqlens for full attention
-        var b_cu = try self.rt.allocBuf((g.t + 1) * @sizeOf(i32), false);
+        // Per-frame cu_seqlens for multi-frame attention; single-frame uses num_spans = 0 to unlock FlashMHA.
+        var b_cu: Buf = .{};
         defer self.rt.freeBuf(&b_cu);
-        const cu_ptr: [*]i32 = @ptrCast(@alignCast(b_cu.ptr().?));
-        for (0..g.t + 1) |ti| cu_ptr[ti] = @intCast(ti * g.h * g.w);
+        if (g.t > 1) {
+            b_cu = try self.rt.allocBuf((g.t + 1) * @sizeOf(i32), false);
+            const cu_ptr: [*]i32 = @ptrCast(@alignCast(b_cu.ptr().?));
+            for (0..g.t + 1) |ti| cu_ptr[ti] = @intCast(ti * g.h * g.w);
+        }
 
-        var b_norm = try self.rt.allocBuf(N * H * @sizeOf(f32), false);
+        const ane_shared = (self.ane_backend != null);
+        var b_norm = if (ane_shared)
+            try self.rt.allocBuf(N * H * @sizeOf(f32), false)
+        else
+            try self.rt.allocPrivateBuf(N * H * @sizeOf(f32), false);
         defer self.rt.freeBuf(&b_norm);
-        var b_q = try self.rt.allocBuf(N * H * @sizeOf(f32), false);
+        var b_q = try self.rt.allocPrivateBuf(N * H * @sizeOf(f32), false);
         defer self.rt.freeBuf(&b_q);
-        var b_k = try self.rt.allocBuf(N * H * @sizeOf(f32), false);
+        var b_k = try self.rt.allocPrivateBuf(N * H * @sizeOf(f32), false);
         defer self.rt.freeBuf(&b_k);
-        var b_v = try self.rt.allocBuf(N * H * @sizeOf(f32), false);
+        var b_v = try self.rt.allocPrivateBuf(N * H * @sizeOf(f32), false);
         defer self.rt.freeBuf(&b_v);
-        var b_attn = try self.rt.allocBuf(N * H * @sizeOf(f32), false);
+        var b_attn = try self.rt.allocPrivateBuf(N * H * @sizeOf(f32), false);
         defer self.rt.freeBuf(&b_attn);
-        var b_ffn = try self.rt.allocBuf(N * inter * @sizeOf(f32), false);
+        var b_ffn = if (ane_shared)
+            try self.rt.allocBuf(N * inter * @sizeOf(f32), false)
+        else
+            try self.rt.allocPrivateBuf(N * inter * @sizeOf(f32), false);
         defer self.rt.freeBuf(&b_ffn);
 
         const n_i32: i32 = @intCast(N);
@@ -258,35 +294,82 @@ pub const MuseGlimmerVisionNative = struct {
             try self.mm.layerNorm(&b_h, &self.ln_pre.w, &self.ln_pre.b, &b_h, n_i32, h_i32, self.cfg.layer_norm_eps, self.ln_pre.is_bf16);
 
             for (self.layers) |*blk| {
-                try self.mm.layerNorm(&b_h, &blk.norm1.w, &blk.norm1.b, &b_norm, n_i32, h_i32, self.cfg.layer_norm_eps, blk.norm1.is_bf16);
-                try blk.q_proj.apply(&self.mm, &b_norm, &b_q, n_i32, false);
-                try blk.k_proj.apply(&self.mm, &b_norm, &b_k, n_i32, false);
-                try blk.v_proj.apply(&self.mm, &b_norm, &b_v, n_i32, false);
+                const qkv_bf16_in = self.mm.canUseMpp(n_i32, blk.q_proj.n, h_i32, blk.q_proj.is_bf16) and
+                    self.mm.canUseMpp(n_i32, blk.k_proj.n, h_i32, blk.k_proj.is_bf16) and
+                    self.mm.canUseMpp(n_i32, blk.v_proj.n, h_i32, blk.v_proj.is_bf16);
+                if (qkv_bf16_in) {
+                    try self.mm.layerNormBf16(&b_h, &blk.norm1.w, &blk.norm1.b, &b_norm, n_i32, h_i32, self.cfg.layer_norm_eps, blk.norm1.is_bf16);
+                    try blk.q_proj.applyBf16In(&self.mm, &b_norm, &b_q, n_i32, false, .none);
+                    try blk.k_proj.applyBf16In(&self.mm, &b_norm, &b_k, n_i32, false, .none);
+                    try blk.v_proj.applyBf16In(&self.mm, &b_norm, &b_v, n_i32, false, .none);
+                } else {
+                    try self.mm.layerNorm(&b_h, &blk.norm1.w, &blk.norm1.b, &b_norm, n_i32, h_i32, self.cfg.layer_norm_eps, blk.norm1.is_bf16);
+                    try blk.q_proj.apply(&self.mm, &b_norm, &b_q, n_i32, false);
+                    try blk.k_proj.apply(&self.mm, &b_norm, &b_k, n_i32, false);
+                    try blk.v_proj.apply(&self.mm, &b_norm, &b_v, n_i32, false);
+                }
                 try self.mm.rope2d(&b_q, &b_cos, &b_sin, n_i32, nh_i32, hd_i32);
                 try self.mm.rope2d(&b_k, &b_cos, &b_sin, n_i32, nh_i32, hd_i32);
-                try self.mm.mha(&b_q, &b_k, &b_v, &b_attn, n_i32, nh_i32, nh_i32, hd_i32, scale, 0, &b_cu, @intCast(g.t));
+                try self.mm.mha(
+                    &b_q,
+                    &b_k,
+                    &b_v,
+                    &b_attn,
+                    n_i32,
+                    nh_i32,
+                    nh_i32,
+                    hd_i32,
+                    scale,
+                    0,
+                    if (g.t > 1) &b_cu else null,
+                    if (g.t > 1) @intCast(g.t) else 0,
+                );
                 try blk.proj.apply(&self.mm, &b_attn, &b_h, n_i32, true);
 
-                try self.mm.layerNorm(&b_h, &blk.norm2.w, &blk.norm2.b, &b_norm, n_i32, h_i32, self.cfg.layer_norm_eps, blk.norm2.is_bf16);
-                const ane_ptr: ?*vit_ane_mod.VitAneBackend = if (self.ane_backend != null) &self.ane_backend.? else null;
-                try vit_ane_mod.VitAneBackend.applyMlp(
-                    ane_ptr,
-                    &self.mm,
-                    &b_norm,
-                    &blk.fc1.w,
-                    if (blk.fc1.has_bias) &blk.fc1.b else null,
-                    blk.fc1.is_bf16,
-                    &blk.fc2.w,
-                    if (blk.fc2.has_bias) &blk.fc2.b else null,
-                    blk.fc2.is_bf16,
-                    &b_ffn,
-                    &b_h,
-                    N,
-                    H,
-                    inter,
-                    .gelu_exact,
-                    true,
-                );
+                if (self.ane_backend != null) {
+                    try self.mm.layerNorm(&b_h, &blk.norm2.w, &blk.norm2.b, &b_norm, n_i32, h_i32, self.cfg.layer_norm_eps, blk.norm2.is_bf16);
+                    try vit_ane_mod.VitAneBackend.applyMlp(
+                        &self.ane_backend.?,
+                        &self.mm,
+                        &b_norm,
+                        &blk.fc1.w,
+                        if (blk.fc1.has_bias) &blk.fc1.b else null,
+                        blk.fc1.is_bf16,
+                        &blk.fc2.w,
+                        if (blk.fc2.has_bias) &blk.fc2.b else null,
+                        blk.fc2.is_bf16,
+                        &b_ffn,
+                        &b_h,
+                        N,
+                        H,
+                        inter,
+                        .gelu_exact,
+                        true,
+                    );
+                } else {
+                    try self.mm.layerNormMlp(
+                        &b_h,
+                        &blk.norm2.w,
+                        &blk.norm2.b,
+                        &b_norm,
+                        &blk.fc1.w,
+                        if (blk.fc1.has_bias) &blk.fc1.b else null,
+                        &b_ffn,
+                        &blk.fc2.w,
+                        if (blk.fc2.has_bias) &blk.fc2.b else null,
+                        &b_h,
+                        n_i32,
+                        h_i32,
+                        @intCast(inter),
+                        h_i32,
+                        self.cfg.layer_norm_eps,
+                        blk.norm2.is_bf16,
+                        blk.fc1.is_bf16,
+                        blk.fc2.is_bf16,
+                        .gelu_exact,
+                        true,
+                    );
+                }
             }
             try self.mm.layerNorm(&b_h, &self.ln_post.w, &self.ln_post.b, &b_h, n_i32, h_i32, self.cfg.layer_norm_eps, self.ln_post.is_bf16);
             try self.mm.commitAndWait();
@@ -323,9 +406,9 @@ pub const MuseGlimmerVisionNative = struct {
         const ad1_out: usize = @intCast(self.adapter_fc1.n);
         const ad2_out: usize = @intCast(self.adapter_fc2.n);
         const proj_out: usize = @intCast(self.vision_proj.n);
-        var b_ad1 = try self.rt.allocBuf(n_merged * ad1_out * @sizeOf(f32), false);
+        var b_ad1 = try self.rt.allocPrivateBuf(n_merged * ad1_out * @sizeOf(f32), false);
         defer self.rt.freeBuf(&b_ad1);
-        var b_ad2 = try self.rt.allocBuf(n_merged * ad2_out * @sizeOf(f32), false);
+        var b_ad2 = try self.rt.allocPrivateBuf(n_merged * ad2_out * @sizeOf(f32), false);
         defer self.rt.freeBuf(&b_ad2);
         var b_out = try self.rt.allocBuf(n_merged * proj_out * @sizeOf(f32), false);
         defer self.rt.freeBuf(&b_out);
@@ -335,9 +418,23 @@ pub const MuseGlimmerVisionNative = struct {
         {
             var mm_committed = false;
             errdefer if (!mm_committed) self.mm.abort();
-            try self.adapter_fc1.apply(&self.mm, &b_shuf, &b_ad1, @intCast(n_merged), false);
-            try self.mm.act(&b_ad1, &b_ad1, @intCast(n_merged * ad1_out), .gelu_exact);
-            try self.adapter_fc2.apply(&self.mm, &b_ad1, &b_ad2, @intCast(n_merged), false);
+            try self.mm.mlpAct(
+                &b_shuf,
+                &self.adapter_fc1.w,
+                if (self.adapter_fc1.has_bias) &self.adapter_fc1.b else null,
+                &b_ad1,
+                &self.adapter_fc2.w,
+                if (self.adapter_fc2.has_bias) &self.adapter_fc2.b else null,
+                &b_ad2,
+                @intCast(n_merged),
+                self.adapter_fc1.k,
+                self.adapter_fc1.n,
+                self.adapter_fc2.n,
+                self.adapter_fc1.is_bf16,
+                self.adapter_fc2.is_bf16,
+                .gelu_exact,
+                false,
+            );
             try self.vision_proj.apply(&self.mm, &b_ad2, &b_out, @intCast(n_merged), false);
             try self.mm.commitAndWait();
             mm_committed = true;

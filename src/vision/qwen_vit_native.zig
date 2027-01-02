@@ -277,7 +277,36 @@ pub const QwenVitNative = struct {
             .ane_backend = ane_backend,
             .scratch = .{ .ds = ds_scratch },
         };
+        self.promoteReadOnlyWeightsToPrivate();
         return self;
+    }
+
+    fn promoteReadOnlyWeightsToPrivate(self: *QwenVitNative) void {
+        var list: std.ArrayListUnmanaged(*Buf) = .empty;
+        defer list.deinit(self.allocator);
+        list.append(self.allocator, &self.patch_w) catch return;
+        list.append(self.allocator, &self.patch_b) catch return;
+        const keep_mlp_shared = (self.ane_backend != null);
+        for (self.blocks) |*blk| {
+            blk.norm1.appendBufs(&list, self.allocator) catch return;
+            blk.qkv.appendBufs(&list, self.allocator) catch return;
+            blk.proj.appendBufs(&list, self.allocator) catch return;
+            blk.norm2.appendBufs(&list, self.allocator) catch return;
+            // ANE MLP backend reads fc1/fc2 weights from CPU pointers; keep them Shared when opted in.
+            if (!keep_mlp_shared) {
+                blk.fc1.appendBufs(&list, self.allocator) catch return;
+                blk.fc2.appendBufs(&list, self.allocator) catch return;
+            }
+        }
+        self.merger.norm.appendBufs(&list, self.allocator) catch return;
+        self.merger.fc1.appendBufs(&list, self.allocator) catch return;
+        self.merger.fc2.appendBufs(&list, self.allocator) catch return;
+        for (self.deepstack_mergers) |*dm| {
+            dm.norm.appendBufs(&list, self.allocator) catch return;
+            dm.fc1.appendBufs(&list, self.allocator) catch return;
+            dm.fc2.appendBufs(&list, self.allocator) catch return;
+        }
+        self.rt.promoteToPrivateBatch(list.items, true);
     }
 
     pub fn deinit(self: *QwenVitNative) void {
@@ -315,19 +344,26 @@ pub const QwenVitNative = struct {
         const half_d = hd / 2;
 
         const sc = &self.scratch;
+        const ane_shared = (self.ane_backend != null);
         try self.rt.ensureBuf(&sc.pix, N * patch_dim * @sizeOf(f32), false);
         try self.rt.ensureBuf(&sc.pos, N * H * @sizeOf(f32), false);
         try self.rt.ensureBuf(&sc.cos, N * half_d * @sizeOf(f32), false);
         try self.rt.ensureBuf(&sc.sin, N * half_d * @sizeOf(f32), false);
-        try self.rt.ensureBuf(&sc.h, N * H * @sizeOf(f32), false);
-        try self.rt.ensureBuf(&sc.norm, N * H * @sizeOf(f32), false);
-        try self.rt.ensureBuf(&sc.qkv, N * 3 * H * @sizeOf(f32), false);
-        try self.rt.ensureBuf(&sc.q, N * H * @sizeOf(f32), false);
-        try self.rt.ensureBuf(&sc.k, N * H * @sizeOf(f32), false);
-        try self.rt.ensureBuf(&sc.v, N * H * @sizeOf(f32), false);
-        try self.rt.ensureBuf(&sc.attn, N * H * @sizeOf(f32), false);
-        try self.rt.ensureBuf(&sc.ffn, N * inter * @sizeOf(f32), false);
-        try self.rt.ensureBuf(&sc.m1, n_merged * (H * m2) * @sizeOf(f32), false);
+        if (ane_shared) {
+            try self.rt.ensureBuf(&sc.h, N * H * @sizeOf(f32), false);
+            try self.rt.ensureBuf(&sc.norm, N * H * @sizeOf(f32), false);
+            try self.rt.ensureBuf(&sc.ffn, N * inter * @sizeOf(f32), false);
+        } else {
+            try self.rt.ensurePrivateBuf(&sc.h, N * H * @sizeOf(f32), false);
+            try self.rt.ensurePrivateBuf(&sc.norm, N * H * @sizeOf(f32), false);
+            try self.rt.ensurePrivateBuf(&sc.ffn, N * inter * @sizeOf(f32), false);
+        }
+        try self.rt.ensurePrivateBuf(&sc.qkv, N * 3 * H * @sizeOf(f32), false);
+        try self.rt.ensurePrivateBuf(&sc.q, N * H * @sizeOf(f32), false);
+        try self.rt.ensurePrivateBuf(&sc.k, N * H * @sizeOf(f32), false);
+        try self.rt.ensurePrivateBuf(&sc.v, N * H * @sizeOf(f32), false);
+        try self.rt.ensurePrivateBuf(&sc.attn, N * H * @sizeOf(f32), false);
+        try self.rt.ensurePrivateBuf(&sc.m1, n_merged * (H * m2) * @sizeOf(f32), false);
         try self.rt.ensureBuf(&sc.out, n_merged * out_h * @sizeOf(f32), false);
         for (sc.ds) |*db| try self.rt.ensureBuf(db, n_merged * out_h * @sizeOf(f32), false);
 
@@ -351,52 +387,123 @@ pub const QwenVitNative = struct {
         try self.mm.add(&sc.h, &sc.pos, &sc.h, n_i32 * h_i32);
 
         for (self.blocks, 0..) |*blk, bi| {
-            try self.mm.layerNorm(&sc.h, &blk.norm1.w, &blk.norm1.b, &sc.norm, n_i32, h_i32, LN_EPS, blk.norm1.is_bf16);
-            try blk.qkv.apply(&self.mm, &sc.norm, &sc.qkv, n_i32, false);
+            try self.mm.layerNormGemm(
+                &sc.h,
+                &blk.norm1.w,
+                &blk.norm1.b,
+                &sc.norm,
+                &blk.qkv.w,
+                if (blk.qkv.has_bias) &blk.qkv.b else null,
+                &sc.qkv,
+                n_i32,
+                blk.qkv.n,
+                h_i32,
+                LN_EPS,
+                blk.norm1.is_bf16,
+                blk.qkv.is_bf16,
+                false,
+                .none,
+            );
             try self.mm.splitQkv(&sc.qkv, &sc.q, &sc.k, &sc.v, n_i32, nh_i32, hd_i32);
             try self.mm.rope2d(&sc.q, &sc.cos, &sc.sin, n_i32, nh_i32, hd_i32);
             try self.mm.rope2d(&sc.k, &sc.cos, &sc.sin, n_i32, nh_i32, hd_i32);
             try self.mm.mha(&sc.q, &sc.k, &sc.v, &sc.attn, n_i32, nh_i32, nh_i32, hd_i32, scale, 0, null, 0);
             try blk.proj.apply(&self.mm, &sc.attn, &sc.h, n_i32, true);
 
-            try self.mm.layerNorm(&sc.h, &blk.norm2.w, &blk.norm2.b, &sc.norm, n_i32, h_i32, LN_EPS, blk.norm2.is_bf16);
-            const ane_ptr: ?*vit_ane_mod.VitAneBackend = if (self.ane_backend != null) &self.ane_backend.? else null;
-            try vit_ane_mod.VitAneBackend.applyMlp(
-                ane_ptr,
-                &self.mm,
-                &sc.norm,
-                &blk.fc1.w,
-                if (blk.fc1.has_bias) &blk.fc1.b else null,
-                blk.fc1.is_bf16,
-                &blk.fc2.w,
-                if (blk.fc2.has_bias) &blk.fc2.b else null,
-                blk.fc2.is_bf16,
-                &sc.ffn,
-                &sc.h,
-                N,
-                H,
-                inter,
-                .gelu_tanh,
-                true,
-            );
+            if (self.ane_backend != null) {
+                try self.mm.layerNorm(&sc.h, &blk.norm2.w, &blk.norm2.b, &sc.norm, n_i32, h_i32, LN_EPS, blk.norm2.is_bf16);
+                try vit_ane_mod.VitAneBackend.applyMlp(
+                    &self.ane_backend.?,
+                    &self.mm,
+                    &sc.norm,
+                    &blk.fc1.w,
+                    if (blk.fc1.has_bias) &blk.fc1.b else null,
+                    blk.fc1.is_bf16,
+                    &blk.fc2.w,
+                    if (blk.fc2.has_bias) &blk.fc2.b else null,
+                    blk.fc2.is_bf16,
+                    &sc.ffn,
+                    &sc.h,
+                    N,
+                    H,
+                    inter,
+                    .gelu_tanh,
+                    true,
+                );
+            } else {
+                try self.mm.layerNormMlp(
+                    &sc.h,
+                    &blk.norm2.w,
+                    &blk.norm2.b,
+                    &sc.norm,
+                    &blk.fc1.w,
+                    if (blk.fc1.has_bias) &blk.fc1.b else null,
+                    &sc.ffn,
+                    &blk.fc2.w,
+                    if (blk.fc2.has_bias) &blk.fc2.b else null,
+                    &sc.h,
+                    n_i32,
+                    h_i32,
+                    @intCast(inter),
+                    h_i32,
+                    LN_EPS,
+                    blk.norm2.is_bf16,
+                    blk.fc1.is_bf16,
+                    blk.fc2.is_bf16,
+                    .gelu_tanh,
+                    true,
+                );
+            }
 
             for (self.cfg.deepstack_layers, 0..) |target_bi, di| {
                 if (bi == target_bi) {
                     const dm = &self.deepstack_mergers[di];
                     // postshuffle_norm: treat [N, H] as [n_merged, H*m2] directly
-                    try self.mm.layerNorm(&sc.h, &dm.norm.w, &dm.norm.b, &sc.norm, nm_i32, hm2_i32, LN_EPS, dm.norm.is_bf16);
-                    try dm.fc1.apply(&self.mm, &sc.norm, &sc.m1, nm_i32, false);
-                    try self.mm.act(&sc.m1, &sc.m1, nm_i32 * hm2_i32, .gelu_exact);
-                    try dm.fc2.apply(&self.mm, &sc.m1, &sc.ds[di], nm_i32, false);
+                    try self.mm.layerNormMlp(
+                        &sc.h,
+                        &dm.norm.w,
+                        &dm.norm.b,
+                        &sc.norm,
+                        &dm.fc1.w,
+                        if (dm.fc1.has_bias) &dm.fc1.b else null,
+                        &sc.m1,
+                        &dm.fc2.w,
+                        if (dm.fc2.has_bias) &dm.fc2.b else null,
+                        &sc.ds[di],
+                        nm_i32,
+                        hm2_i32,
+                        dm.fc1.n,
+                        dm.fc2.n,
+                        LN_EPS,
+                        dm.norm.is_bf16,
+                        dm.fc1.is_bf16,
+                        dm.fc2.is_bf16,
+                        .gelu_exact,
+                        false,
+                    );
                 }
             }
         }
 
         // Final spatial merger: LN on [N, H], then view as [n_merged, H*m2] -> fc1 -> GELU_EXACT -> fc2
         try self.mm.layerNorm(&sc.h, &self.merger.norm.w, &self.merger.norm.b, &sc.norm, n_i32, h_i32, LN_EPS, self.merger.norm.is_bf16);
-        try self.merger.fc1.apply(&self.mm, &sc.norm, &sc.m1, nm_i32, false);
-        try self.mm.act(&sc.m1, &sc.m1, nm_i32 * hm2_i32, .gelu_exact);
-        try self.merger.fc2.apply(&self.mm, &sc.m1, &sc.out, nm_i32, false);
+        try self.mm.mlpAct(
+            &sc.norm,
+            &self.merger.fc1.w,
+            if (self.merger.fc1.has_bias) &self.merger.fc1.b else null,
+            &sc.m1,
+            &self.merger.fc2.w,
+            if (self.merger.fc2.has_bias) &self.merger.fc2.b else null,
+            &sc.out,
+            nm_i32,
+            hm2_i32,
+            self.merger.fc1.n,
+            self.merger.fc2.n,
+            self.merger.fc1.is_bf16,
+            self.merger.fc2.is_bf16,
+            .gelu_exact,
+            false,
+        );
         try self.mm.commitAndWait();
         mm_committed = true;
 

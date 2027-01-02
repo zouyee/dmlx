@@ -521,10 +521,29 @@ pub const MetalRuntime = struct {
     }
 
     /// Promote read-only Shared GPU buffers to GPU-private storage
-    /// (`MTLResourceStorageModePrivate`) in one batched blit command buffer and
-    /// optionally pin them in the runtime's `MTLResidencySet`.
+    /// (`MTLResourceStorageModePrivate`) in bounded batched blit command buffers
+    /// (<= 64 MiB transient peak per chunk) and optionally pin them in the
+    /// runtime's `MTLResidencySet`.
     /// On allocation or blit failure, unpromoted buffers remain intact in Shared memory.
     pub fn promoteToPrivateBatch(self: *MetalRuntime, bufs: []const *Buf, register_residency: bool) void {
+        if (bufs.len == 0) return;
+        const chunk_byte_cap: usize = 64 * 1024 * 1024;
+        var start: usize = 0;
+        while (start < bufs.len) {
+            var end: usize = start;
+            var chunk_bytes: usize = 0;
+            while (end < bufs.len) {
+                const sz = bufs[end].raw.alloc_bytes;
+                if (end > start and chunk_bytes +| sz > chunk_byte_cap) break;
+                chunk_bytes +|= sz;
+                end += 1;
+            }
+            self.promoteToPrivateChunk(bufs[start..end], register_residency);
+            start = end;
+        }
+    }
+
+    fn promoteToPrivateChunk(self: *MetalRuntime, bufs: []const *Buf, register_residency: bool) void {
         if (bufs.len == 0) return;
         const rt = fromHandle(self.handle) orelse return;
         const privs = std.heap.c_allocator.alloc(?*anyopaque, bufs.len) catch return;

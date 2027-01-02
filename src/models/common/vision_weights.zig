@@ -179,6 +179,16 @@ pub const VisionLinear = struct {
         try mm.gemm(x, &self.w, b_ptr, out, M, self.n, self.k, self.is_bf16, add_res);
     }
 
+    pub fn applyAct(self: *const VisionLinear, mm: *MmContext, x: *const Buf, out: *Buf, M: i32, add_res: bool, act_kind: mm_mod.GemmAct) !void {
+        const b_ptr: ?*const Buf = if (self.has_bias) &self.b else null;
+        try mm.gemmAct(x, &self.w, b_ptr, out, M, self.n, self.k, self.is_bf16, add_res, act_kind);
+    }
+
+    pub fn applyBf16In(self: *const VisionLinear, mm: *MmContext, x_bf16: *const Buf, out: *Buf, M: i32, add_res: bool, act_kind: mm_mod.GemmAct) !void {
+        const b_ptr: ?*const Buf = if (self.has_bias) &self.b else null;
+        try mm.gemmBf16In(x_bf16, &self.w, b_ptr, out, M, self.n, self.k, add_res, act_kind);
+    }
+
     pub fn applyOffset(
         self: *const VisionLinear,
         mm: *MmContext,
@@ -192,6 +202,26 @@ pub const VisionLinear = struct {
         const b_ptr: ?*const Buf = if (self.has_bias) &self.b else null;
         try mm.gemmOffset(x, x_off_bytes, &self.w, b_ptr, out, out_off_bytes, M, self.n, self.k, self.is_bf16, add_res);
     }
+
+    pub fn applyOffsetAct(
+        self: *const VisionLinear,
+        mm: *MmContext,
+        x: *const Buf,
+        x_off_bytes: usize,
+        out: *Buf,
+        out_off_bytes: usize,
+        M: i32,
+        add_res: bool,
+        act_kind: mm_mod.GemmAct,
+    ) !void {
+        const b_ptr: ?*const Buf = if (self.has_bias) &self.b else null;
+        try mm.gemmOffsetAct(x, x_off_bytes, &self.w, b_ptr, out, out_off_bytes, M, self.n, self.k, self.is_bf16, add_res, act_kind);
+    }
+
+    pub fn appendBufs(self: *VisionLinear, list: *std.ArrayListUnmanaged(*Buf), allocator: std.mem.Allocator) !void {
+        try list.append(allocator, &self.w);
+        if (self.has_bias) try list.append(allocator, &self.b);
+    }
 };
 
 pub const VisionNorm = struct {
@@ -203,6 +233,11 @@ pub const VisionNorm = struct {
     pub fn deinit(self: *VisionNorm, rt: *MetalRuntime) void {
         rt.freeBuf(&self.w);
         if (self.has_bias) rt.freeBuf(&self.b);
+    }
+
+    pub fn appendBufs(self: *VisionNorm, list: *std.ArrayListUnmanaged(*Buf), allocator: std.mem.Allocator) !void {
+        try list.append(allocator, &self.w);
+        if (self.has_bias) try list.append(allocator, &self.b);
     }
 
     pub fn loadWeightOnly(rt: *MetalRuntime, idx: *const st_mod.TensorIndex, pool: *FdPool, name: []const u8) !VisionNorm {

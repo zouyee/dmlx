@@ -19,6 +19,7 @@ pub const metal_prefill_attn_mpp: [:0]const u8 = @embedFile("shaders/metal_prefi
 pub const metal_gqa_decode: [:0]const u8 = @embedFile("shaders/metal_gqa_decode.metal");
 pub const metal_lmhead: [:0]const u8 = @embedFile("shaders/metal_lmhead.metal");
 pub const multimodal_native: [:0]const u8 = @embedFile("shaders/multimodal_native.metal");
+pub const multimodal_native_mpp: [:0]const u8 = @embedFile("shaders/multimodal_native_mpp.metal");
 pub const code2wav_native: [:0]const u8 = @embedFile("shaders/code2wav_native.metal");
 pub const dflash2_native: [:0]const u8 = @embedFile("shaders/dflash2_native.metal");
 pub const qwen4_verify: [:0]const u8 = @embedFile("shaders/qwen4_verify.metal");
@@ -42,6 +43,7 @@ pub const all_shaders = [_]struct { name: []const u8, src: [:0]const u8 }{
     .{ .name = "metal_gqa_decode.metal", .src = metal_gqa_decode },
     .{ .name = "metal_lmhead.metal", .src = metal_lmhead },
     .{ .name = "multimodal_native.metal", .src = multimodal_native },
+    .{ .name = "multimodal_native_mpp.metal", .src = multimodal_native_mpp },
     .{ .name = "code2wav_native.metal", .src = code2wav_native },
     .{ .name = "dflash2_native.metal", .src = dflash2_native },
     .{ .name = "qwen4_verify.metal", .src = qwen4_verify },

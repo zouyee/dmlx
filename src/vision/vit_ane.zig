@@ -729,9 +729,23 @@ pub const VitAneBackend = struct {
                 }
             }
         }
-        try mm.gemm(x_norm, fc1_w, fc1_b, ffn_buf, n_i32, inter_i32, h_i32, fc1_is_bf16, false);
-        try mm.act(ffn_buf, ffn_buf, n_i32 * inter_i32, act_kind);
-        try mm.gemm(ffn_buf, fc2_w, fc2_b, out_h, n_i32, h_i32, inter_i32, fc2_is_bf16, add_residual);
+        try mm.mlpAct(
+            x_norm,
+            fc1_w,
+            fc1_b,
+            ffn_buf,
+            fc2_w,
+            fc2_b,
+            out_h,
+            n_i32,
+            h_i32,
+            inter_i32,
+            h_i32,
+            fc1_is_bf16,
+            fc2_is_bf16,
+            act_kind.toGemmAct(),
+            add_residual,
+        );
     }
 };
 
