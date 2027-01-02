@@ -31,6 +31,7 @@ const generation = @import("../../generation.zig");
 const metrics_mod = @import("../../metrics.zig");
 const expert_residency = @import("../common/expert_residency.zig");
 const prefix_mod = @import("native_prefix.zig");
+const multi_slot_prefix = @import("../common/multi_slot_prefix.zig");
 const prefix_table = @import("../common/prefix_slot_table.zig");
 const parallel_load = @import("../common/parallel_load.zig");
 const nw = @import("../common/native_weights.zig");
@@ -139,6 +140,8 @@ pub const Qwen4NativeRunner = struct {
     prefix_store: prefix_mod.NativePrefixStore,
     active_tokens: std.ArrayListUnmanaged(u32) = .empty,
     pending_reset: bool = false,
+    slot0_retained_live: bool = false,
+    slot0_decode_save_deferred: bool = false,
     // Deferred post-prefill snapshot save: keeps df2.sync() + 60MB memcpy off the TTFT critical path.
     pending_prefix_save: bool = false,
     pending_prefix_first_tok: u32 = 0,
@@ -543,6 +546,7 @@ pub const Qwen4NativeRunner = struct {
 
     pub fn deinit(self: *Qwen4NativeRunner) void {
         // Drain in-flight GPU work before freeing any slot or drafter buffers.
+        self.flushRetainedLiveSlot0Save();
         qwen4_nv.qwen4_native_sync(self.eng);
         if (self.df2) |d| d.sync();
         for (&self.extra_slots) |*es| {
@@ -582,16 +586,58 @@ pub const Qwen4NativeRunner = struct {
         };
     }
 
+    fn flushRetainedLiveSlot0Save(self: *Qwen4NativeRunner) void {
+        if (!self.slot0_decode_save_deferred) return;
+        self.slot0_decode_save_deferred = false;
+        if (self.prefix_store.isDisabled() or self.active_tokens.items.len < 32) return;
+        qwen4_nv.qwen4_native_sync(self.eng);
+        if (self.df2) |d| d.sync();
+        self.saveDecodeEndSlot(0, self.active_tokens.items, &self.states);
+    }
+
+    fn tryContinueLiveSlot0(self: *Qwen4NativeRunner, tokens: []const u32, log_suffix: []const u8) usize {
+        if (!self.slot0_retained_live or self.prefix_store.isDisabled()) return 0;
+        const live = self.active_tokens.items;
+        if (!multi_slot_prefix.canContinueLiveTokens(live, tokens, 32)) return 0;
+        if (self.states.full.len == 0 or self.states.full[0].offset != @as(i32, @intCast(live.len))) return 0;
+        if (self.useMultiSlotPagedForSlot(0)) {
+            if (!qwen4_nv.qwen4_native_paged_kv_slot_active(self.eng, 0)) return 0;
+            const pkv = qwen4_nv.qwen4_native_paged_kv_ptr(self.eng) orelse return 0;
+            if (pkv.sessionCommittedTokens(0) != live.len) return 0;
+            if (self.prefix_store.ms_prefix.hasLongerRamMatch(tokens, live.len)) return 0;
+        }
+        if (self.df2) |d| {
+            if (!d.prepareLiveContinue(0, live.len)) return 0;
+        }
+        self.slot0_retained_live = false;
+        self.slot0_decode_save_deferred = false;
+        self.spec.reset();
+        self.last_cached_tokens[0] = live.len;
+        multi_slot_prefix.recordLiveContinueTelemetry("qwen4_native", 0, log_suffix, live.len, tokens.len);
+        return live.len;
+    }
+
     pub fn reset(self: *Qwen4NativeRunner) !void {
         if (self.pending_reset) return;
         const had_pending = self.pending_prefix_save;
         self.flushPendingPrefixSave();
+        self.spec.reset();
+        const live_len = self.active_tokens.items.len;
+        if (!self.prefix_store.isDisabled() and live_len >= 32 and self.states.full.len > 0 and
+            self.states.full[0].offset == @as(i32, @intCast(live_len)))
+        {
+            self.slot0_retained_live = true;
+            self.slot0_decode_save_deferred = !had_pending;
+            self.pending_reset = true;
+            return;
+        }
         qwen4_nv.qwen4_native_sync(self.eng);
         if (self.df2) |d| d.sync();
-        if (!had_pending and self.active_tokens.items.len >= 32) {
+        self.slot0_retained_live = false;
+        self.slot0_decode_save_deferred = false;
+        if (!had_pending and live_len >= 32) {
             self.saveDecodeEndSlot(0, self.active_tokens.items, &self.states);
         }
-        self.spec.reset();
         self.slot_last_saved_len[0] = 0;
         self.pending_reset = true;
     }
@@ -664,6 +710,8 @@ pub const Qwen4NativeRunner = struct {
         }
         self.kv_quant_bits = eff_bits;
         self.prefix_store.resetMultiSlotTree(qwen4_nv.qwen4_native_paged_kv_ptr(self.eng));
+        self.slot0_retained_live = false;
+        self.slot0_decode_save_deferred = false;
         const model_max: usize = @max(@as(usize, self.weights.cfg.max_position_embeddings), 4096);
         const eff_max: usize = if (max_seq_len > 0) @min(max_seq_len, model_max) else model_max;
         const rc = qwen4_nv.qwen4_native_configure_kv_quant(self.eng, @intCast(eff_bits), @intCast(eff_max));
@@ -676,6 +724,8 @@ pub const Qwen4NativeRunner = struct {
         self.prefix_store.configure(max_mb, max_entries);
         if (self.prefix_store.isDisabled()) {
             self.pending_prefix_save = false;
+            self.slot0_retained_live = false;
+            self.slot0_decode_save_deferred = false;
         }
     }
 
@@ -724,7 +774,11 @@ pub const Qwen4NativeRunner = struct {
             }
         }
         if (self.pending_reset) {
+            self.slot0_retained_live = false;
+            self.slot0_decode_save_deferred = false;
             qwen4_nv.qwen4_native_paged_kv_reset_slot(self.eng, 0);
+            self.active_tokens.clearRetainingCapacity();
+            self.slot_last_saved_len[0] = 0;
         }
         freed += self.prefix_store.reclaimMultiSlotIdle(qwen4_nv.qwen4_native_paged_kv_ptr(self.eng));
         if (qwen4_nv.qwen4_native_paged_kv_ptr(self.eng)) |pkv| {
@@ -1041,12 +1095,20 @@ pub const Qwen4NativeRunner = struct {
         if (self.pending_reset) {
             self.pending_reset = false;
             is_new_prompt = true;
-            const restored = try self.tryRestoreSlotPrefix(0, tokens, &self.states, out_logits_f32, want_full_logits, "");
-            if (restored.exact_first_tok) |tok| {
-                if (!want_full_logits) self.spec.recordPrompt(tokens, tok);
-                return tok;
+            const live_reused = self.tryContinueLiveSlot0(tokens, "");
+            if (live_reused > 0) {
+                run_tokens = tokens[live_reused..];
+            } else {
+                self.flushRetainedLiveSlot0Save();
+                self.slot0_retained_live = false;
+                self.slot_last_saved_len[0] = 0;
+                const restored = try self.tryRestoreSlotPrefix(0, tokens, &self.states, out_logits_f32, want_full_logits, "");
+                if (restored.exact_first_tok) |tok| {
+                    if (!want_full_logits) self.spec.recordPrompt(tokens, tok);
+                    return tok;
+                }
+                run_tokens = tokens[restored.reused..];
             }
-            run_tokens = tokens[restored.reused..];
         }
 
         // Wait for any pending async GPU clears from reset() before running compute.
@@ -1502,6 +1564,7 @@ pub const Qwen4NativeRunner = struct {
             return self.forwardTokens(tokens, null);
         }
         if (tokens.len == 0) return error.EmptyTokens;
+        self.flushRetainedLiveSlot0Save();
         qwen4_nv.qwen4_native_sync(self.eng);
         if (self.df2) |d| try d.resetSlot(slot);
         if (self.ds2) |d| d.resetSlot(slot);
@@ -1597,24 +1660,36 @@ pub const Qwen4NativeRunner = struct {
 
         var cur_off = offset;
         if (offset == 0) {
-            if (self.df2) |d| try d.resetSlot(slot);
-            if (self.ds2) |d| d.resetSlot(slot);
-            sp.reset();
-            if (slot == 0) self.pending_reset = false;
-            const restored = try self.tryRestoreSlotPrefix(slot, full_prompt, st, null, false, " (chunked)");
-            if (restored.exact_first_tok) |out_id| {
-                sp.recordPrompt(full_prompt, out_id);
-                out_consumed.* = full_prompt.len;
-                out_first_token.* = out_id;
-                return true;
+            if (slot == 0) {
+                self.pending_reset = false;
+                cur_off = self.tryContinueLiveSlot0(full_prompt, " (chunked)");
+            } else {
+                self.flushRetainedLiveSlot0Save();
             }
-            cur_off = restored.reused;
-            if (cur_off == 0) self.rt.waitPendingClears();
+            if (cur_off == 0) {
+                if (slot == 0) {
+                    self.flushRetainedLiveSlot0Save();
+                    self.slot0_retained_live = false;
+                    self.slot_last_saved_len[0] = 0;
+                }
+                if (self.df2) |d| try d.resetSlot(slot);
+                if (self.ds2) |d| d.resetSlot(slot);
+                sp.reset();
+                const restored = try self.tryRestoreSlotPrefix(slot, full_prompt, st, null, false, " (chunked)");
+                if (restored.exact_first_tok) |out_id| {
+                    sp.recordPrompt(full_prompt, out_id);
+                    out_consumed.* = full_prompt.len;
+                    out_first_token.* = out_id;
+                    return true;
+                }
+                cur_off = restored.reused;
+                if (cur_off == 0) self.rt.waitPendingClears();
+            }
             try self.ensureTailCapsSyncedSlot(slot, st, @intCast(full_prompt.len - cur_off));
             self.slot_sys_checkpoint[slot] = if (!self.prefix_store.isDisabled())
                 prefix_table.planSystemCheckpoint(
                     full_prompt,
-                    0,
+                    cur_off,
                     true,
                     .{ .start_tok = 248045, .end_tok = 248046, .min_tokens = 48, .min_prefix = 32, .min_tail = 4, .min_turn_ends = 2 },
                     if (self.df2 != null) Qwen4NativeDFlash2.ring_capacity else null,
@@ -1698,13 +1773,16 @@ pub const Qwen4NativeRunner = struct {
         }
         // Flush any pending slot-0 prefix snapshot BEFORE prefix lookup or df2.resetSlot(0).
         self.flushPendingPrefixSave();
-        // Preserve prefix cache hits (exact prompt or system-turn checkpoint) instead of
-        // resetting and re-prefilling all tokens from scratch in the batched path.
+        self.flushRetainedLiveSlot0Save();
+        // Preserve prefix cache hits (live slot 0, exact prompt, or system-turn checkpoint)
+        // instead of resetting and re-prefilling all tokens from scratch in the batched path.
         for (prompts, 0..) |p, idx| {
-            const has_hit = if (self.useMultiSlotPagedForSlot(slots[idx]))
+            const live_hit = (slots[idx] == 0 and self.slot0_retained_live and !self.prefix_store.isDisabled() and
+                multi_slot_prefix.canContinueLiveTokens(self.active_tokens.items, p, 32));
+            const has_hit = live_hit or (if (self.useMultiSlotPagedForSlot(slots[idx]))
                 self.prefix_store.hasMultiSlotPrefixMatch(p, self.df2 != null, self.ds2 != null)
             else
-                (self.prefix_store.findBestMatch(p, self.df2 != null, self.ds2 != null, true, false, slots[idx] == 0) != null);
+                (self.prefix_store.findBestMatch(p, self.df2 != null, self.ds2 != null, true, false, slots[idx] == 0) != null));
             if (has_hit) {
                 for (0..B) |i| out_tokens[i] = try self.prefillSlot(slots[i], prompts[i]);
                 return;
@@ -1720,6 +1798,9 @@ pub const Qwen4NativeRunner = struct {
             if (self.df2) |d| try d.resetSlot(slot);
             if (slot == 0) {
                 self.pending_reset = false;
+                self.slot0_retained_live = false;
+                self.slot0_decode_save_deferred = false;
+                self.slot_last_saved_len[0] = 0;
                 self.pending_prefix_save = false;
                 qwen4_nv.qwen4_native_paged_kv_reset_slot(self.eng, 0);
                 try self.states.resetAsync();

@@ -671,6 +671,7 @@ pub const Inkling2NativeRunner = struct {
     }
 
     pub fn deinit(self: *Inkling2NativeRunner) void {
+        if (self.slots.isRetainedLive(0)) self.saveDecodeEndSlot(0);
         ink2_nv.inkling2_native_sync(self.eng);
         self.ms_prefix.deinit(ink2_nv.inkling2_native_paged_kv_ptr(self.eng));
         self.slots.deinit(self.allocator);
@@ -701,11 +702,44 @@ pub const Inkling2NativeRunner = struct {
         self.allocator.destroy(self);
     }
 
+    fn flushRetainedLiveSlot0Save(self: *Inkling2NativeRunner) void {
+        if (!self.slots.isRetainedLive(0)) return;
+        self.saveDecodeEndSlot(0);
+    }
+
+    fn tryContinueLiveSlot0(self: *Inkling2NativeRunner, tokens: []const u32, log_suffix: []const u8) usize {
+        if (!self.useMultiSlotPaged() or self.ms_prefix.isDisabled()) return 0;
+        if (!self.slots.canContinueLive(0, tokens, 32)) return 0;
+        const live_len = self.slots.tokensOf(0).len;
+        if (self.visits[0].cache_offset != @as(i32, @intCast(live_len)) or
+            self.visits[0].cache_len != @as(i32, @intCast(live_len))) return 0;
+        const pkv = ink2_nv.inkling2_native_paged_kv_ptr(self.eng) orelse return 0;
+        if (pkv.sessionCommittedTokens(0) != live_len) return 0;
+        if (self.ms_prefix.hasLongerRamMatch(tokens, live_len)) return 0;
+        if (self.df2) |df2| {
+            if (!df2.prepareLiveContinue(0, live_len)) return 0;
+        }
+        _ = self.slots.consumeRetainedLive(0);
+        self.slots.prefill_done[0] = false;
+        self.spec.reset();
+        self.slots.last_cached_tokens[0] = live_len;
+        multi_slot_prefix.recordLiveContinueTelemetry("inkling2_native", 0, log_suffix, live_len, tokens.len);
+        return live_len;
+    }
+
     pub fn reset(self: *Inkling2NativeRunner) !void {
         if (self.useMultiSlotPaged()) {
             if (!self.slots.pending_reset) {
-                self.saveDecodeEndSlot(0);
-                self.slots.prefill_done[0] = false;
+                const live_len = self.slots.tokensOf(0).len;
+                const can_retain = !self.ms_prefix.isDisabled() and live_len >= 32 and
+                    self.visits[0].cache_offset == @as(i32, @intCast(live_len)) and
+                    self.visits[0].cache_len == @as(i32, @intCast(live_len));
+                if (can_retain) {
+                    self.slots.markRetainedLive(0);
+                } else {
+                    self.saveDecodeEndSlot(0);
+                    self.slots.prefill_done[0] = false;
+                }
                 self.spec.reset();
                 self.slots.pending_reset = true;
             }
@@ -812,6 +846,9 @@ pub const Inkling2NativeRunner = struct {
 
     pub fn configurePrefixCache(self: *Inkling2NativeRunner, max_mb: ?usize, max_entries: ?usize) void {
         self.ms_prefix.configure(max_mb, max_entries);
+        if (self.ms_prefix.isDisabled()) {
+            _ = self.slots.consumeRetainedLive(0);
+        }
     }
 
     fn localSlidingBytesPerSlot(self: *const Inkling2NativeRunner) usize {
@@ -857,6 +894,7 @@ pub const Inkling2NativeRunner = struct {
         var freed: usize = 0;
         if (self.slots.consumePendingReset()) {
             ink2_nv.inkling2_native_reset_paged_slot(self.eng, 0);
+            if (self.df2) |d| d.reset();
             self.conv_slab.zeroHost();
             for (&self.visits) |*v| v.reset();
             self.slots.clearSlot(0);
@@ -1318,13 +1356,18 @@ pub const Inkling2NativeRunner = struct {
         var pos_off: usize = 0;
         if (is_new_prompt) {
             if (total_vis_rows == 0) {
-                var exact_tok: ?u32 = null;
-                pos_off = self.restoreMultiSlotPrefix(0, tokens, &self.visits, &self.conv_slab, out_logits_f32, &exact_tok);
-                if (exact_tok) |ft| {
-                    self.spec.recordPrompt(tokens, ft);
-                    return ft;
+                pos_off = self.tryContinueLiveSlot0(tokens, "");
+                if (pos_off == 0) {
+                    if (self.slots.consumeRetainedLive(0)) self.saveDecodeEndSlot(0);
+                    var exact_tok: ?u32 = null;
+                    pos_off = self.restoreMultiSlotPrefix(0, tokens, &self.visits, &self.conv_slab, out_logits_f32, &exact_tok);
+                    if (exact_tok) |ft| {
+                        self.spec.recordPrompt(tokens, ft);
+                        return ft;
+                    }
                 }
             } else {
+                if (self.slots.consumeRetainedLive(0)) self.saveDecodeEndSlot(0);
                 ink2_nv.inkling2_native_sync(self.eng);
                 if (self.useMultiSlotPaged()) {
                     _ = ink2_nv.inkling2_native_engage_paged_slot(self.eng, 0);
@@ -1694,6 +1737,7 @@ pub const Inkling2NativeRunner = struct {
         if (tokens.len == 0) return error.EmptyTokens;
 
         ink2_nv.inkling2_native_sync(self.eng);
+        self.flushRetainedLiveSlot0Save();
         const es = try self.ensureExtraSlot(slot);
         es.reset();
         if (self.df2) |df2| try df2.resetSlot(slot);
@@ -1763,14 +1807,22 @@ pub const Inkling2NativeRunner = struct {
         ink2_nv.inkling2_native_sync(self.eng);
 
         var cur_off = offset;
+        var continued_live = false;
         if (offset == 0) {
             if (slot == 0) {
                 try self.reset();
                 self.slots.pending_reset = false;
-                self.conv_slab.zeroHost();
-                for (&self.visits) |*v| v.reset();
-                self.spec.reset();
+                cur_off = self.tryContinueLiveSlot0(full_prompt, " (chunked)");
+                if (cur_off > 0) {
+                    continued_live = true;
+                } else {
+                    if (self.slots.consumeRetainedLive(0)) self.saveDecodeEndSlot(0);
+                    self.conv_slab.zeroHost();
+                    for (&self.visits) |*v| v.reset();
+                    self.spec.reset();
+                }
             } else {
+                self.flushRetainedLiveSlot0Save();
                 const es = try self.ensureExtraSlot(slot);
                 es.reset();
             }
@@ -1779,14 +1831,16 @@ pub const Inkling2NativeRunner = struct {
         const conv_slab = try self.slotConvSlab(slot);
         const sp = try self.slotSpec(slot);
         if (offset == 0) {
-            if (self.df2) |df2| try df2.resetSlot(slot);
-            var exact_tok: ?u32 = null;
-            cur_off = self.restoreMultiSlotPrefix(slot, full_prompt, visits, conv_slab, null, &exact_tok);
-            if (exact_tok) |ft| {
-                sp.recordPrompt(full_prompt, ft);
-                out_consumed.* = full_prompt.len;
-                out_first_token.* = ft;
-                return true;
+            if (!continued_live) {
+                if (self.df2) |df2| try df2.resetSlot(slot);
+                var exact_tok: ?u32 = null;
+                cur_off = self.restoreMultiSlotPrefix(slot, full_prompt, visits, conv_slab, null, &exact_tok);
+                if (exact_tok) |ft| {
+                    sp.recordPrompt(full_prompt, ft);
+                    out_consumed.* = full_prompt.len;
+                    out_first_token.* = ft;
+                    return true;
+                }
             }
             for (visits) |*v| try v.ensureCap(&self.rt, @intCast(full_prompt.len - cur_off));
             self.slots.sys_checkpoint[slot] = prefix_table.planSystemCheckpoint(

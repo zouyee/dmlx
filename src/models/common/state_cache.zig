@@ -437,6 +437,16 @@ pub const StateCache = struct {
         return best;
     }
 
+    /// Returns true when `ram_entries` already contains a prefix of `tokens`
+    /// strictly longer than `min_len` (pure in-memory scan, zero disk I/O).
+    pub fn hasRamPrefixLongerThan(self: *const StateCache, tokens: []const u32, min_len: usize) bool {
+        for (self.ram_entries.items) |*e| {
+            if (e.tokens.len <= min_len or e.tokens.len > tokens.len) continue;
+            if (std.mem.eql(u32, e.tokens, tokens[0..e.tokens.len])) return true;
+        }
+        return false;
+    }
+
     pub fn ramUsedBytes(self: *const StateCache) usize {
         return self.ram_used_bytes;
     }

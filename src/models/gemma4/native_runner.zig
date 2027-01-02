@@ -656,4 +656,89 @@ test "Gemma4 multi-slot shared PagedKvStore cross-slot hit, B=2 decode, and incr
     const t_restart = try r_restart.prefillSlot(1, &p_s1);
     try std.testing.expectEqual(@as(usize, p_s1.len), r_restart.lastCachedPromptTokens(1));
     try std.testing.expectEqual(ref_s1_t0, t_restart);
+
+    // 6. Live-slot zero-restore continuation on slot 0 (both prefillSlot and prefillSlotChunk),
+    //    plus deferred decode-end flush on branch eviction and idle reclaim.
+    var s0_trace = std.ArrayListUnmanaged(u32).empty;
+    defer s0_trace.deinit(alloc);
+    try s0_trace.appendSlice(alloc, &p_base);
+    var anc_live = try r.prefillSlot(0, &p_base);
+    for (0..4) |_| {
+        var out_toks: [generation.MAX_NATIVE_SPEC_EMIT]u32 = undefined;
+        const cnt = try r.stepSpeculative(anc_live, &out_toks);
+        try std.testing.expect(cnt >= 1);
+        try s0_trace.append(alloc, anc_live);
+        for (0..cnt - 1) |k| try s0_trace.append(alloc, out_toks[k]);
+        anc_live = out_toks[cnt - 1];
+    }
+    const turn1_len = s0_trace.items.len;
+    r.releaseSlot(0);
+    try std.testing.expect(r.slots.isRetainedLive(0));
+
+    // Turn 2 strictly extends Turn 1 -> continues directly on live GPU slot 0 (zero restore).
+    var p_turn2 = std.ArrayListUnmanaged(u32).empty;
+    defer p_turn2.deinit(alloc);
+    try p_turn2.appendSlice(alloc, s0_trace.items);
+    try p_turn2.appendSlice(alloc, &.{ anc_live, 4, 7, 11, 13, 17, 19 });
+    const t2_live = try r.prefillSlot(0, p_turn2.items);
+    try std.testing.expect(!r.slots.isRetainedLive(0));
+    try std.testing.expectEqual(turn1_len, r.lastCachedPromptTokens(0));
+    const t2_ref = try r_ref.prefillSlot(0, p_turn2.items);
+    try std.testing.expectEqual(t2_ref, t2_live);
+
+    // Decode 2 more steps, release, then continue via prefillSlotChunk(0, ...).
+    var s0_t2_trace = std.ArrayListUnmanaged(u32).empty;
+    defer s0_t2_trace.deinit(alloc);
+    try s0_t2_trace.appendSlice(alloc, p_turn2.items);
+    var anc_t2 = t2_live;
+    for (0..2) |_| {
+        var out_toks: [generation.MAX_NATIVE_SPEC_EMIT]u32 = undefined;
+        const cnt = try r.stepSpeculative(anc_t2, &out_toks);
+        try s0_t2_trace.append(alloc, anc_t2);
+        for (0..cnt - 1) |k| try s0_t2_trace.append(alloc, out_toks[k]);
+        anc_t2 = out_toks[cnt - 1];
+    }
+    const turn2_end_len = s0_t2_trace.items.len;
+    r.releaseSlot(0);
+    try std.testing.expect(r.slots.isRetainedLive(0));
+
+    var p_turn3 = std.ArrayListUnmanaged(u32).empty;
+    defer p_turn3.deinit(alloc);
+    try p_turn3.appendSlice(alloc, s0_t2_trace.items);
+    try p_turn3.appendSlice(alloc, &.{ anc_t2, 2, 5, 8, 12 });
+    var chunk_off: usize = 0;
+    var t3_live: u32 = 0;
+    while (true) {
+        var next_off: usize = chunk_off;
+        if (try r.prefillSlotChunk(0, p_turn3.items, chunk_off, 64, &next_off, &t3_live)) break;
+        chunk_off = next_off;
+    }
+    try std.testing.expectEqual(turn2_end_len, r.lastCachedPromptTokens(0));
+    const t3_ref = try r_ref.prefillSlot(0, p_turn3.items);
+    try std.testing.expectEqual(t3_ref, t3_live);
+
+    // Release and diverge with an unrelated prompt: eviction flushes Turn 3's decode-end
+    // boundary into StateCache before wiping slot 0, so a later resume still reuses Turn 3.
+    r.releaseSlot(0);
+    try std.testing.expect(r.slots.isRetainedLive(0));
+    var p_other: [64]u32 = undefined;
+    for (0..p_other.len) |i| p_other[i] = @intCast((i * 11 + 23) % V);
+    _ = try r.prefillSlot(0, &p_other);
+    try std.testing.expectEqual(@as(usize, 0), r.lastCachedPromptTokens(0));
+
+    // Resume from Turn 3's prompt -> hits the flushed boundary from StateCache (not live slot 0).
+    var p_resume = std.ArrayListUnmanaged(u32).empty;
+    defer p_resume.deinit(alloc);
+    try p_resume.appendSlice(alloc, p_turn3.items);
+    try p_resume.appendSlice(alloc, &.{ t3_live, 3, 6 });
+    const t_res_got = try r.prefillSlot(0, p_resume.items);
+    try std.testing.expectEqual(p_turn3.items.len, r.lastCachedPromptTokens(0));
+    const t_res_ref = try r_ref.prefillSlot(0, p_resume.items);
+    try std.testing.expectEqual(t_res_ref, t_res_got);
+
+    // Idle reclaim clears a retained-live slot cleanly.
+    r.releaseSlot(0);
+    try std.testing.expect(r.slots.isRetainedLive(0));
+    _ = r.reclaimIdleMemory();
+    try std.testing.expect(!r.slots.isRetainedLive(0));
 }

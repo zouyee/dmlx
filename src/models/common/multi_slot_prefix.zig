@@ -96,6 +96,35 @@ pub const DecodeEndPolicy = enum {
     ram_and_l2,
 };
 
+/// Returns true when `prompt` strictly extends `live` (`prompt.len > live.len`),
+/// allowing a runner to continue directly on its live GPU slot without resetting
+/// or decompressing boundary state. Exact-length repeats return false so callers
+/// fall through to `StateCache` for cached `first_token_id` / logits.
+pub fn canContinueLiveTokens(live: []const u32, prompt: []const u32, min_tokens: usize) bool {
+    if (live.len < min_tokens or prompt.len <= live.len) return false;
+    return std.mem.eql(u32, prompt[0..live.len], live);
+}
+
+/// Records RAM prefix hit metrics and emits a uniform log line when a runner
+/// continues directly on a retained live GPU slot (zero state restore).
+pub fn recordLiveContinueTelemetry(
+    tag: []const u8,
+    slot: usize,
+    log_suffix: []const u8,
+    reused: usize,
+    prompt_len: usize,
+) void {
+    metrics_mod.global.recordPrefixRamHit();
+    std.log.info("[{s}] slot {d} live-slot continuation{s}: reused {d}/{d} tokens (delta={d}, zero-restore)", .{
+        tag,
+        slot,
+        log_suffix,
+        reused,
+        prompt_len,
+        prompt_len -| reused,
+    });
+}
+
 /// Pure-data per-slot prefix and lifecycle bookkeeping table shared across multi-slot
 /// runners so clearing, restoring, and resetting a slot cannot drift across parallel arrays.
 pub fn SlotBookkeeping(comptime max_slots: usize) type {
@@ -106,6 +135,7 @@ pub fn SlotBookkeeping(comptime max_slots: usize) type {
         last_saved_len: [max_slots]usize = @splat(0),
         last_cached_tokens: [max_slots]usize = @splat(0),
         prefill_done: [max_slots]bool = @splat(false),
+        retained_live: [max_slots]bool = @splat(false),
         sys_checkpoint: [max_slots]usize = @splat(0),
         pending_reset: bool = false,
 
@@ -119,7 +149,28 @@ pub fn SlotBookkeeping(comptime max_slots: usize) type {
             self.last_saved_len[slot] = 0;
             self.last_cached_tokens[slot] = 0;
             self.prefill_done[slot] = false;
+            self.retained_live[slot] = false;
             self.sys_checkpoint[slot] = 0;
+        }
+
+        pub fn markRetainedLive(self: *Self, slot: usize) void {
+            if (slot >= max_slots) return;
+            self.retained_live[slot] = true;
+        }
+
+        pub fn isRetainedLive(self: *const Self, slot: usize) bool {
+            return slot < max_slots and self.retained_live[slot];
+        }
+
+        pub fn consumeRetainedLive(self: *Self, slot: usize) bool {
+            if (slot >= max_slots or !self.retained_live[slot]) return false;
+            self.retained_live[slot] = false;
+            return true;
+        }
+
+        pub fn canContinueLive(self: *const Self, slot: usize, prompt: []const u32, min_tokens: usize) bool {
+            if (slot >= max_slots or !self.retained_live[slot]) return false;
+            return canContinueLiveTokens(self.tokens[slot].items, prompt, min_tokens);
         }
 
         pub fn clearAll(self: *Self) void {
@@ -344,6 +395,15 @@ pub const MultiSlotPrefixManager = struct {
 
     pub fn isDisabled(self: *const MultiSlotPrefixManager) bool {
         return self.disabled or (self.state_ram_budget_bytes == 0 and self.prefix_kv_max_bytes == 0 and !self.l2_enabled);
+    }
+
+    /// Returns true when RAM `StateCache` holds a boundary matching more than
+    /// `live_len + BLOCK_TOKENS` tokens of `prompt`, so callers prefer restoring
+    /// that longer boundary over continuing from a shorter live slot.
+    pub fn hasLongerRamMatch(self: *const MultiSlotPrefixManager, prompt: []const u32, live_len: usize) bool {
+        if (self.isDisabled()) return false;
+        const sc = if (self.state_cache != null) &self.state_cache.? else return false;
+        return sc.hasRamPrefixLongerThan(prompt, live_len +| pbt_mod.BLOCK_TOKENS);
     }
 
     pub const WARM_PROMPT_SAVE_MIN_DELTA: usize = 512;
@@ -876,4 +936,29 @@ test "SlotBookkeeping keeps slot tokens, saved offsets, checkpoints, and pending
     try std.testing.expectEqual(@as(usize, 0), sb.lastCached(1));
     try std.testing.expectEqual(@as(usize, 0), sb.sys_checkpoint[1]);
     try std.testing.expect(!sb.prefill_done[1]);
+    try std.testing.expect(!sb.isRetainedLive(1));
+
+    var base: [32]u32 = undefined;
+    for (0..base.len) |i| base[i] = @intCast(i + 1);
+    var ext: [40]u32 = undefined;
+    @memcpy(ext[0..32], &base);
+    for (32..40) |i| ext[i] = @intCast(i + 100);
+    var diff = ext;
+    diff[15] = 9999;
+
+    try sb.appendSlice(alloc, 0, &base);
+    sb.prefill_done[0] = true;
+    try std.testing.expect(!sb.canContinueLive(0, &ext, 32));
+    sb.markRetainedLive(0);
+    try std.testing.expect(sb.isRetainedLive(0));
+    // Retaining a live slot preserves `prefill_done` so deferred decode-end save can flush on eviction.
+    try std.testing.expect(sb.prefill_done[0]);
+    try std.testing.expect(sb.canContinueLive(0, &ext, 32));
+    // Exact-length repeat must fall through to StateCache for cached first_token/logits.
+    try std.testing.expect(!sb.canContinueLive(0, &base, 32));
+    try std.testing.expect(!sb.canContinueLive(0, &diff, 32));
+    try std.testing.expect(!sb.canContinueLive(0, &ext, 33));
+    try std.testing.expect(sb.consumeRetainedLive(0));
+    try std.testing.expect(!sb.consumeRetainedLive(0));
+    try std.testing.expect(!sb.canContinueLive(0, &ext, 32));
 }

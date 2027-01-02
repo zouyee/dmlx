@@ -669,6 +669,21 @@ pub const Qwen4NativeDFlash2 = struct {
         }
     }
 
+    /// Flushes any deferred slot observation and validates that `slot`'s drafter
+    /// ring matches `expected_fed` before continuing directly on a retained live slot.
+    pub fn prepareLiveContinue(self: *Qwen4NativeDFlash2, slot: usize, expected_fed: usize) bool {
+        self.sync();
+        if (slot >= self.rings.len) return false;
+        const r = if (self.rings[slot]) |*ring| ring else return false;
+        if (r.ring_fed != @as(i64, @intCast(expected_fed))) return false;
+        r.use_subset = self.subset_split > 0;
+        r.subset_oob_cnt = 0;
+        r.recent_len = 0;
+        r.recent_idx = 0;
+        if (slot == 0) self.last_draft_len = 0;
+        return true;
+    }
+
     pub fn reset(self: *Qwen4NativeDFlash2) void {
         self.pending_obs_len = 0;
         self.pending_obs_tap = null;

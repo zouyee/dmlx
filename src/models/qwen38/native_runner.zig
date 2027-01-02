@@ -319,6 +319,8 @@ pub const Qwen38NativeRunner = struct {
     ms_prefix: multi_slot_prefix.MultiSlotPrefixManager,
     active_tokens: std.ArrayListUnmanaged(u32) = .empty,
     pending_reset: bool = false,
+    slot0_retained_live: bool = false,
+    slot0_decode_save_deferred: bool = false,
     // Deferred post-prefill snapshot save keeps sync + ~100 MiB host memcpy off TTFT.
     pending_prefix_save: bool = false,
     pending_prefix_next_tok: u32 = 0,
@@ -598,6 +600,7 @@ pub const Qwen38NativeRunner = struct {
 
     pub fn deinit(self: *Qwen38NativeRunner) void {
         // Drain GPU & deferred GDN SSM commits BEFORE freeing extra_slot / df2 / states.
+        self.flushRetainedLiveSlot0Save();
         q38_nv.qwen38_native_sync(self.eng);
         if (self.df2) |d| d.sync();
         if (self.ane_split) |sp| ane_split_mod.ane_split_destroy(sp);
@@ -635,8 +638,51 @@ pub const Qwen38NativeRunner = struct {
         }
         self.active_tokens.clearRetainingCapacity();
         self.slot_last_saved_len[0] = 0;
+        self.slot0_retained_live = false;
+        self.slot0_decode_save_deferred = false;
         self.rope_delta = 0;
         self.has_vision_prompt = false;
+    }
+
+    inline fn prefixCacheEnabledSlot0(self: *const Qwen38NativeRunner) bool {
+        return if (self.useMultiSlotPagedForSlot(0)) !self.ms_prefix.isDisabled() else !self.prefix_slots.isDisabled();
+    }
+
+    fn flushRetainedLiveSlot0Save(self: *Qwen38NativeRunner) void {
+        if (!self.slot0_decode_save_deferred) return;
+        self.slot0_decode_save_deferred = false;
+        if (!self.prefixCacheEnabledSlot0() or self.has_vision_prompt or self.active_tokens.items.len < 16) return;
+        q38_nv.qwen38_native_sync(self.eng);
+        if (self.df2) |d| d.sync();
+        if (self.useMultiSlotPagedForSlot(0) and q38_nv.qwen38_native_paged_kv_slot_active(self.eng, 0)) {
+            self.saveDecodeEndMultiSlot(0, &self.gdn_slabs, &self.attn_states, self.active_tokens.items);
+        } else {
+            self.savePrefixSnapshot(null, null) catch |err| {
+                std.log.warn("[qwen38_native] prefix snapshot save failed: {}", .{err});
+            };
+        }
+    }
+
+    fn tryContinueLiveSlot0(self: *Qwen38NativeRunner, tokens: []const u32, log_suffix: []const u8) usize {
+        if (!self.slot0_retained_live or !self.prefixCacheEnabledSlot0() or self.has_vision_prompt or self.rope_delta != 0) return 0;
+        const live = self.active_tokens.items;
+        if (!multi_slot_prefix.canContinueLiveTokens(live, tokens, 32)) return 0;
+        if (self.attn_states[0].offset != @as(i32, @intCast(live.len))) return 0;
+        if (self.useMultiSlotPagedForSlot(0)) {
+            if (!q38_nv.qwen38_native_paged_kv_slot_active(self.eng, 0)) return 0;
+            const pkv = q38_nv.qwen38_native_paged_kv_ptr(self.eng) orelse return 0;
+            if (pkv.sessionCommittedTokens(0) != live.len) return 0;
+            if (self.ms_prefix.hasLongerRamMatch(tokens, live.len)) return 0;
+        }
+        if (self.df2) |d| {
+            if (!d.prepareLiveContinue(0, live.len)) return 0;
+        }
+        self.slot0_retained_live = false;
+        self.slot0_decode_save_deferred = false;
+        self.spec.reset();
+        self.last_cached_tokens[0] = live.len;
+        multi_slot_prefix.recordLiveContinueTelemetry("qwen38_native", 0, log_suffix, live.len, tokens.len);
+        return live.len;
     }
 
     fn flushPendingPrefixSave(self: *Qwen38NativeRunner) void {
@@ -656,10 +702,21 @@ pub const Qwen38NativeRunner = struct {
         if (self.pending_reset) return;
         const had_pending = self.pending_prefix_save;
         self.flushPendingPrefixSave();
+        self.spec.reset();
+        const live_len = self.active_tokens.items.len;
+        if (self.prefixCacheEnabledSlot0() and !self.has_vision_prompt and self.rope_delta == 0 and
+            live_len >= 32 and self.attn_states[0].offset == @as(i32, @intCast(live_len)))
+        {
+            self.slot0_retained_live = true;
+            self.slot0_decode_save_deferred = !had_pending;
+            self.pending_reset = true;
+            return;
+        }
         q38_nv.qwen38_native_sync(self.eng);
         if (self.df2) |d| d.sync();
-        self.spec.reset();
-        if (!had_pending and !self.has_vision_prompt and self.active_tokens.items.len >= 16) {
+        self.slot0_retained_live = false;
+        self.slot0_decode_save_deferred = false;
+        if (!had_pending and !self.has_vision_prompt and live_len >= 16) {
             if (self.useMultiSlotPagedForSlot(0) and q38_nv.qwen38_native_paged_kv_slot_active(self.eng, 0)) {
                 self.saveDecodeEndMultiSlot(0, &self.gdn_slabs, &self.attn_states, self.active_tokens.items);
             } else {
@@ -749,6 +806,8 @@ pub const Qwen38NativeRunner = struct {
             }
         }
         self.ms_prefix.resetTree(q38_nv.qwen38_native_paged_kv_ptr(self.eng));
+        self.slot0_retained_live = false;
+        self.slot0_decode_save_deferred = false;
         const model_max: usize = @max(@as(usize, self.cfg.max_position_embeddings), 4096);
         const eff_max: usize = if (max_seq_len > 0) @min(max_seq_len, model_max) else model_max;
         const rc = q38_nv.qwen38_native_configure_kv_quant(self.eng, @intCast(eff_bits), @intCast(eff_max));
@@ -782,6 +841,10 @@ pub const Qwen38NativeRunner = struct {
         self.ms_prefix.configure(max_mb, max_entries);
         if (self.prefix_slots.isDisabled()) {
             self.pending_prefix_save = false;
+        }
+        if (!self.prefixCacheEnabledSlot0()) {
+            self.slot0_retained_live = false;
+            self.slot0_decode_save_deferred = false;
         }
     }
 
@@ -828,7 +891,11 @@ pub const Qwen38NativeRunner = struct {
             }
         }
         if (self.pending_reset) {
+            self.slot0_retained_live = false;
+            self.slot0_decode_save_deferred = false;
             q38_nv.qwen38_native_paged_kv_reset_slot(self.eng, 0);
+            self.active_tokens.clearRetainingCapacity();
+            self.slot_last_saved_len[0] = 0;
         }
         freed += self.ms_prefix.reclaimIdle(q38_nv.qwen38_native_paged_kv_ptr(self.eng));
         if (q38_nv.qwen38_native_paged_kv_ptr(self.eng)) |pkv| {
@@ -1024,54 +1091,61 @@ pub const Qwen38NativeRunner = struct {
         var is_new_prompt = false;
         if (self.pending_reset) {
             self.pending_reset = false;
-            self.rope_delta = 0;
-            self.has_vision_prompt = false;
             is_new_prompt = true;
             self.last_cached_tokens[0] = 0;
-            if (total_vis_rows == 0) {
-                const want_full_logits = (out_logits_f32 != null);
-                if (self.useMultiSlotPagedForSlot(0)) {
-                    const ms_hit_opt = self.tryRestoreMultiSlot(0, tokens, &self.gdn_slabs, &self.attn_states, true, want_full_logits, "") catch |err| blk: {
-                        std.log.warn("[qwen38_native] slot 0 multi-slot prefix restore failed: {}", .{err});
-                        break :blk null;
-                    };
-                    if (ms_hit_opt) |ms_hit| {
-                        self.last_cached_tokens[0] = ms_hit.matched_tokens;
-                        if (ms_hit.matched_tokens == tokens.len) {
-                            return self.decodeExactHitLogits(tokens, ms_hit.next_tok, &ms_hit.last_hidden_bf16, out_logits_f32);
+            const live_reused: usize = if (total_vis_rows == 0) self.tryContinueLiveSlot0(tokens, "") else 0;
+            if (live_reused > 0) {
+                run_tokens = tokens[live_reused..];
+            } else {
+                self.flushRetainedLiveSlot0Save();
+                self.slot0_retained_live = false;
+                self.rope_delta = 0;
+                self.has_vision_prompt = false;
+                if (total_vis_rows == 0) {
+                    const want_full_logits = (out_logits_f32 != null);
+                    if (self.useMultiSlotPagedForSlot(0)) {
+                        const ms_hit_opt = self.tryRestoreMultiSlot(0, tokens, &self.gdn_slabs, &self.attn_states, true, want_full_logits, "") catch |err| blk: {
+                            std.log.warn("[qwen38_native] slot 0 multi-slot prefix restore failed: {}", .{err});
+                            break :blk null;
+                        };
+                        if (ms_hit_opt) |ms_hit| {
+                            self.last_cached_tokens[0] = ms_hit.matched_tokens;
+                            if (ms_hit.matched_tokens == tokens.len) {
+                                return self.decodeExactHitLogits(tokens, ms_hit.next_tok, &ms_hit.last_hidden_bf16, out_logits_f32);
+                            }
+                            run_tokens = tokens[ms_hit.matched_tokens..];
+                        } else {
+                            try self.clearStates();
+                            if (self.df2) |d| d.reset();
                         }
-                        run_tokens = tokens[ms_hit.matched_tokens..];
                     } else {
-                        try self.clearStates();
-                        if (self.df2) |d| d.reset();
-                    }
-                } else {
-                    if (self.findBestPrefix(tokens, want_full_logits)) |snap| {
-                        try self.restorePrefixSnapshotSlot(0, &self.gdn_slabs, &self.attn_states, snap);
-                        self.last_cached_tokens[0] = snap.tokens.len;
-                        if (snap.tokens.len == tokens.len) {
-                            std.log.info("[qwen38_native] prefix cache exact hit: reused {d}/{d} tokens", .{
+                        if (self.findBestPrefix(tokens, want_full_logits)) |snap| {
+                            try self.restorePrefixSnapshotSlot(0, &self.gdn_slabs, &self.attn_states, snap);
+                            self.last_cached_tokens[0] = snap.tokens.len;
+                            if (snap.tokens.len == tokens.len) {
+                                std.log.info("[qwen38_native] prefix cache exact hit: reused {d}/{d} tokens", .{
+                                    snap.tokens.len,
+                                    tokens.len,
+                                });
+                                return self.decodeExactHitLogits(tokens, snap.next_tok, &snap.last_hidden_bf16, out_logits_f32);
+                            }
+                            run_tokens = tokens[snap.tokens.len..];
+                            std.log.info("[qwen38_native] prefix cache hit: reused {d}/{d} tokens (delta={d})", .{
                                 snap.tokens.len,
                                 tokens.len,
+                                run_tokens.len,
                             });
-                            return self.decodeExactHitLogits(tokens, snap.next_tok, &snap.last_hidden_bf16, out_logits_f32);
+                        } else {
+                            try self.clearStates();
+                            if (self.df2) |d| d.reset();
                         }
-                        run_tokens = tokens[snap.tokens.len..];
-                        std.log.info("[qwen38_native] prefix cache hit: reused {d}/{d} tokens (delta={d})", .{
-                            snap.tokens.len,
-                            tokens.len,
-                            run_tokens.len,
-                        });
-                    } else {
-                        try self.clearStates();
-                        if (self.df2) |d| d.reset();
                     }
+                } else {
+                    try self.clearStates();
+                    if (self.df2) |d| d.reset();
+                    self.has_vision_prompt = true;
+                    self.rope_delta = computed_rope_delta;
                 }
-            } else {
-                try self.clearStates();
-                if (self.df2) |d| d.reset();
-                self.has_vision_prompt = true;
-                self.rope_delta = computed_rope_delta;
             }
         }
 
@@ -1548,50 +1622,57 @@ pub const Qwen38NativeRunner = struct {
         if (offset == 0) {
             if (slot == 0) {
                 self.pending_reset = false;
-                self.rope_delta = 0;
-                self.has_vision_prompt = false;
                 self.last_cached_tokens[0] = 0;
-                if (ms_slot) {
-                    const ms_hit_opt = self.tryRestoreMultiSlot(0, full_prompt, &self.gdn_slabs, &self.attn_states, true, false, " (chunked)") catch |err| blk: {
-                        std.log.warn("[qwen38_native] slot 0 multi-slot prefix restore failed: {}", .{err});
-                        break :blk null;
-                    };
-                    if (ms_hit_opt) |ms_hit| {
-                        self.last_cached_tokens[0] = ms_hit.matched_tokens;
-                        if (ms_hit.matched_tokens == full_prompt.len and ms_hit.has_next_tok) {
-                            self.spec.recordPrompt(full_prompt, ms_hit.next_tok);
-                            out_consumed.* = full_prompt.len;
-                            out_first_token.* = ms_hit.next_tok;
-                            return true;
-                        }
-                        cur_off = ms_hit.matched_tokens;
-                    } else {
-                        try self.clearStates();
-                        if (self.df2) |d| d.reset();
-                    }
+                const live_reused = self.tryContinueLiveSlot0(full_prompt, " (chunked)");
+                if (live_reused > 0) {
+                    cur_off = live_reused;
                 } else {
-                    if (self.findBestPrefix(full_prompt, false)) |snap| {
-                        try self.restorePrefixSnapshotSlot(0, &self.gdn_slabs, &self.attn_states, snap);
-                        self.last_cached_tokens[0] = snap.tokens.len;
-                        if (snap.tokens.len == full_prompt.len and snap.has_next_tok) {
-                            std.log.info("[qwen38_native] prefix cache exact hit (chunked): reused {d}/{d} tokens", .{
+                    self.flushRetainedLiveSlot0Save();
+                    self.slot0_retained_live = false;
+                    self.rope_delta = 0;
+                    self.has_vision_prompt = false;
+                    if (ms_slot) {
+                        const ms_hit_opt = self.tryRestoreMultiSlot(0, full_prompt, &self.gdn_slabs, &self.attn_states, true, false, " (chunked)") catch |err| blk: {
+                            std.log.warn("[qwen38_native] slot 0 multi-slot prefix restore failed: {}", .{err});
+                            break :blk null;
+                        };
+                        if (ms_hit_opt) |ms_hit| {
+                            self.last_cached_tokens[0] = ms_hit.matched_tokens;
+                            if (ms_hit.matched_tokens == full_prompt.len and ms_hit.has_next_tok) {
+                                self.spec.recordPrompt(full_prompt, ms_hit.next_tok);
+                                out_consumed.* = full_prompt.len;
+                                out_first_token.* = ms_hit.next_tok;
+                                return true;
+                            }
+                            cur_off = ms_hit.matched_tokens;
+                        } else {
+                            try self.clearStates();
+                            if (self.df2) |d| d.reset();
+                        }
+                    } else {
+                        if (self.findBestPrefix(full_prompt, false)) |snap| {
+                            try self.restorePrefixSnapshotSlot(0, &self.gdn_slabs, &self.attn_states, snap);
+                            self.last_cached_tokens[0] = snap.tokens.len;
+                            if (snap.tokens.len == full_prompt.len and snap.has_next_tok) {
+                                std.log.info("[qwen38_native] prefix cache exact hit (chunked): reused {d}/{d} tokens", .{
+                                    snap.tokens.len,
+                                    full_prompt.len,
+                                });
+                                self.spec.recordPrompt(full_prompt, snap.next_tok);
+                                out_consumed.* = full_prompt.len;
+                                out_first_token.* = snap.next_tok;
+                                return true;
+                            }
+                            cur_off = snap.tokens.len;
+                            std.log.info("[qwen38_native] prefix cache hit (chunked): reused {d}/{d} tokens (delta={d})", .{
                                 snap.tokens.len,
                                 full_prompt.len,
+                                full_prompt.len - cur_off,
                             });
-                            self.spec.recordPrompt(full_prompt, snap.next_tok);
-                            out_consumed.* = full_prompt.len;
-                            out_first_token.* = snap.next_tok;
-                            return true;
+                        } else {
+                            try self.clearStates();
+                            if (self.df2) |d| d.reset();
                         }
-                        cur_off = snap.tokens.len;
-                        std.log.info("[qwen38_native] prefix cache hit (chunked): reused {d}/{d} tokens (delta={d})", .{
-                            snap.tokens.len,
-                            full_prompt.len,
-                            full_prompt.len - cur_off,
-                        });
-                    } else {
-                        try self.clearStates();
-                        if (self.df2) |d| d.reset();
                     }
                 }
                 const cp_plan = prefix_table.planSystemCheckpoint(
@@ -1610,6 +1691,7 @@ pub const Qwen38NativeRunner = struct {
                     @intCast(full_prompt.len - cur_off),
                 );
             } else {
+                self.flushRetainedLiveSlot0Save();
                 if (self.df2) |d| try d.resetSlot(slot);
                 const es = try self.ensureExtraSlot(slot);
                 es.clear();
