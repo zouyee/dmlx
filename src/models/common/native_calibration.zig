@@ -67,6 +67,7 @@ pub const NativeCalibration = struct {
     total_updates: u32 = 0,
     dirty: bool = false,
     probe_counter: u32 = 0,
+    depth_probe_counter: u32 = 0,
     pair_gate_enabled: bool = true,
 
     fn readPairGateEnabled() bool {
@@ -313,8 +314,8 @@ pub const NativeCalibration = struct {
 
         // Lightweight cold-start exploration: ensure `def` and one neighbor have timing samples.
         if (self.cost_samples[bi][def] < 2) return def;
-        self.probe_counter += 1;
-        if (self.probe_counter % 16 == 0) {
+        self.depth_probe_counter += 1;
+        if (self.depth_probe_counter % 16 == 0) {
             if (def > lo and self.cost_samples[bi][def - 1] < 2) return def - 1;
             if (def < hi and self.cost_samples[bi][def + 1] < 2) return def + 1;
         }
@@ -338,8 +339,8 @@ pub const NativeCalibration = struct {
         const chosen = if (scored_any) best_n else def;
         // Periodically re-probe an adjacent depth so transient cold-start latency
         // spikes (e.g. streaming cache warmup) cannot trap depth selection forever.
-        if (self.probe_counter % 48 == 0) {
-            const try_up = ((self.probe_counter / 48) % 2 == 0);
+        if (self.depth_probe_counter % 48 == 0) {
+            const try_up = ((self.depth_probe_counter / 48) % 2 == 0);
             if (try_up and chosen < hi) return chosen + 1;
             if (!try_up and chosen > lo) return chosen - 1;
             if (chosen < hi) return chosen + 1;

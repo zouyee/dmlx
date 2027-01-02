@@ -214,10 +214,7 @@ pub const Dsv4NativeRunner = struct {
         const use_paged = runtime_config.pagedKvEnabled();
         var cal_profile_buf: [24]u8 = undefined;
         const total_routed_experts = n_layers * moe_cfg.n_experts;
-        const cal_profile = if (cache_slots < total_routed_experts)
-            native_spec.NativeCalibration.formatStreamingProfileTag(&cal_profile_buf, cache_slots, total_routed_experts)
-        else
-            "";
+        const cal_profile = native_spec.NativeCalibration.formatStreamingProfileTag(&cal_profile_buf, cache_slots, total_routed_experts);
         const self = try initWithComponents(
             allocator,
             cfg,

@@ -24,6 +24,7 @@ const sf = @import("../../native_loader/safetensors.zig");
 const pthread = @cImport(@cInclude("pthread.h"));
 
 pub const LrfuExpertCache = lrfu_mod.LrfuExpertCache;
+pub const AccessScoringHint = lrfu_mod.AccessScoringHint;
 pub const LayerIoPlan = lrfu_mod.LayerIoPlan;
 pub const PrefetchPlan = lrfu_mod.PrefetchPlan;
 pub const MAX_ACTIVE_EXPERTS = lrfu_mod.MAX_ACTIVE_EXPERTS;
@@ -1298,7 +1299,7 @@ pub const StreamingMoeExecutor = struct {
     lookahead_actual_experts: u64 = 0,
     lookahead_predicted_hits: u64 = 0,
     last_la_layer: ?usize = null,
-    last_la_mask: [4]u64 = .{ 0, 0, 0, 0 },
+    last_la_mask: [8]u64 = @splat(0),
     last_la_count: usize = 0,
     bytes_read_ssd: u64 = 0,
 
@@ -1411,6 +1412,17 @@ pub const StreamingMoeExecutor = struct {
         weights: ?[]const u32,
         cancel_queued_prefetch: bool,
     ) !ActiveLayerHandle {
+        return self.beginLayerWithHint(layer_idx, expert_ids, weights, cancel_queued_prefetch, .{});
+    }
+
+    pub fn beginLayerWithHint(
+        self: *StreamingMoeExecutor,
+        layer_idx: usize,
+        expert_ids: []const u32,
+        weights: ?[]const u32,
+        cancel_queued_prefetch: bool,
+        scoring_hint: AccessScoringHint,
+    ) !ActiveLayerHandle {
         if (layer_idx >= self.layers.len) return error.InvalidLayerIndex;
         // Reap/drain prefetch targeting this layer so completed experts convert to
         // 0-latency resident hits without blocking behind unstarted queued prefetches.
@@ -1421,7 +1433,7 @@ pub const StreamingMoeExecutor = struct {
             if (la_layer == layer_idx) {
                 var hits: u64 = 0;
                 for (expert_ids) |eid| {
-                    if (eid < 256) {
+                    if (eid < MAX_ACTIVE_EXPERTS) {
                         const word = eid >> 6;
                         const bit: u6 = @intCast(eid & 63);
                         if ((self.last_la_mask[word] & (@as(u64, 1) << bit)) != 0) hits += 1;
@@ -1431,12 +1443,12 @@ pub const StreamingMoeExecutor = struct {
                 self.lookahead_actual_experts += expert_ids.len;
                 self.lookahead_predicted_hits += hits;
                 self.last_la_layer = null;
-                self.last_la_mask = .{ 0, 0, 0, 0 };
+                self.last_la_mask = @splat(0);
                 self.last_la_count = 0;
             }
         }
 
-        var plan = try self.cache.partitionAndPinWeighted(layer_idx, expert_ids, weights);
+        var plan = try self.cache.partitionAndPinWithHint(layer_idx, expert_ids, weights, scoring_hint);
         errdefer {
             self.cache.completeMissing(&plan, false);
             self.cache.unpinPlan(&plan);
@@ -1532,11 +1544,11 @@ pub const StreamingMoeExecutor = struct {
         self.drainPrefetch();
 
         // Record predicted expert bitset for `target_layer` so `beginLayer` measures exact recall.
-        var mask = [_]u64{ 0, 0, 0, 0 };
+        var mask: [8]u64 = @splat(0);
         var unique_pred: usize = 0;
         const track_limit = @min(predicted_ids.len, MAX_ACTIVE_EXPERTS);
         for (predicted_ids[0..track_limit]) |eid| {
-            if (eid < 256) {
+            if (eid < MAX_ACTIVE_EXPERTS) {
                 const w = eid >> 6;
                 const b: u6 = @intCast(eid & 63);
                 const bit = @as(u64, 1) << b;
@@ -1639,7 +1651,7 @@ pub const StreamingMoeExecutor = struct {
         self.lookahead_actual_experts = 0;
         self.lookahead_predicted_hits = 0;
         self.last_la_layer = null;
-        self.last_la_mask = .{ 0, 0, 0, 0 };
+        self.last_la_mask = @splat(0);
         self.last_la_count = 0;
     }
 

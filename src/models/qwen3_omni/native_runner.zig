@@ -429,7 +429,7 @@ pub const Qwen3OmniNativeRunner = struct {
         }
         const eng = omni_nv.qwen3_omni_native_create(&desc) orelse return error.Qwen3OmniNativeEngineCreateFailed;
         const spec_max = if (streaming_moe) |st|
-            expert_residency.recommendSpecDraftCap(st.cache.slots.len, MAX_LAYERS * 128, 7)
+            expert_residency.recommendSpecDraftCap(st.cache.slots.len, MAX_LAYERS * cfg.thinker.num_experts, 7)
         else
             @as(usize, 7);
 
@@ -437,7 +437,7 @@ pub const Qwen3OmniNativeRunner = struct {
         const model_tag = if (model_path.len > 0) model_path else "qwen3_omni";
         var cal_profile_buf: [24]u8 = undefined;
         const cal_profile = if (streaming_moe) |st|
-            native_spec.NativeCalibration.formatStreamingProfileTag(&cal_profile_buf, st.cache.slots.len, MAX_LAYERS * 128)
+            native_spec.NativeCalibration.formatStreamingProfileTag(&cal_profile_buf, st.cache.slots.len, MAX_LAYERS * cfg.thinker.num_experts)
         else
             "";
         self.* = .{

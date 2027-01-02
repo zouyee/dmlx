@@ -15,6 +15,17 @@
 #include "metal_common.h"
 #include "metal_shim.h"
 
+static _Thread_local void *t_dmlx_last_enc = NULL;
+static _Thread_local void *t_dmlx_last_cb = NULL;
+static _Thread_local void *t_dmlx_poison_enc = NULL;
+static _Thread_local void *t_dmlx_poison_cb = NULL;
+static _Thread_local void *t_dmlx_gate_enc = NULL;
+static _Thread_local void *t_dmlx_gate_buf = NULL;
+static _Thread_local uint32_t *t_dmlx_gate_ptr = NULL;
+static _Thread_local uint32_t t_dmlx_gate_cursor = 0;
+static _Thread_local uint32_t t_dmlx_gate_max = 0;
+static _Thread_local int32_t t_dmlx_gate_overflow = 0;
+
 void *dmlx_mtl_retain(void *obj) {
     if (!obj) return NULL;
     return (void *)CFBridgingRetain((__bridge id)obj);
@@ -22,6 +33,15 @@ void *dmlx_mtl_retain(void *obj) {
 
 void dmlx_mtl_release(void *obj) {
     if (!obj) return;
+    if (__builtin_expect(t_dmlx_poison_cb == obj, 0)) t_dmlx_poison_cb = NULL;
+    if (__builtin_expect(t_dmlx_poison_enc == obj, 0)) t_dmlx_poison_enc = NULL;
+    if (__builtin_expect(t_dmlx_last_cb == obj, 0)) t_dmlx_last_cb = NULL;
+    if (__builtin_expect(t_dmlx_last_enc == obj, 0)) t_dmlx_last_enc = NULL;
+    if (__builtin_expect(t_dmlx_gate_enc == obj || t_dmlx_gate_buf == obj, 0)) {
+        t_dmlx_gate_enc = NULL;
+        t_dmlx_gate_buf = NULL;
+        t_dmlx_gate_ptr = NULL;
+    }
     @autoreleasepool {
         id released = CFBridgingRelease(obj);
         (void)released;
@@ -343,17 +363,6 @@ uint64_t dmlx_mtl_buf_gpu_address(void *buf) {
     return (uint64_t)[(__bridge id<MTLBuffer>)buf gpuAddress];
 }
 
-static _Thread_local void *t_dmlx_last_enc = NULL;
-static _Thread_local void *t_dmlx_last_cb = NULL;
-static _Thread_local void *t_dmlx_poison_enc = NULL;
-static _Thread_local void *t_dmlx_poison_cb = NULL;
-static _Thread_local void *t_dmlx_gate_enc = NULL;
-static _Thread_local void *t_dmlx_gate_buf = NULL;
-static _Thread_local uint32_t *t_dmlx_gate_ptr = NULL;
-static _Thread_local uint32_t t_dmlx_gate_cursor = 0;
-static _Thread_local uint32_t t_dmlx_gate_max = 0;
-static _Thread_local int32_t t_dmlx_gate_overflow = 0;
-
 static inline int dmlx_force_retained_cb(void) {
     static _Atomic int s_cached = -1;
     int v = atomic_load_explicit(&s_cached, memory_order_relaxed);
@@ -408,7 +417,10 @@ void *dmlx_mtl_cmdbuf_create(void *queue, int32_t unretained) {
         id<MTLCommandQueue> q = (__bridge id<MTLCommandQueue>)queue;
         const int use_unretained = (unretained != 0) && !dmlx_force_retained_cb();
         id<MTLCommandBuffer> cb = use_unretained ? [q commandBufferWithUnretainedReferences] : [q commandBuffer];
-        return cb ? (void *)CFBridgingRetain(cb) : NULL;
+        if (!cb) return NULL;
+        void *ret = (void *)CFBridgingRetain(cb);
+        if (__builtin_expect(t_dmlx_poison_cb == ret, 0)) t_dmlx_poison_cb = NULL;
+        return ret;
     }
 }
 

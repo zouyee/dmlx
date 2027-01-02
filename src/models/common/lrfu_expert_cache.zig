@@ -60,7 +60,12 @@ pub const Slot = struct {
     resident_pages: bool = false,
 };
 
-pub const MAX_ACTIVE_EXPERTS: usize = 256;
+pub const MAX_ACTIVE_EXPERTS: usize = 512;
+
+pub const AccessScoringHint = struct {
+    mode: enum { auto, decode_verify, wide_prefill } = .auto,
+    burst_mean_w: f64 = 1.0,
+};
 
 /// Partition plan for a single MoE layer's active experts.
 /// Enables Resident/Missing same-layer compute-I/O overlap:
@@ -242,6 +247,16 @@ pub const LrfuExpertCache = struct {
         expert_ids: []const u32,
         weights: ?[]const u32,
     ) !LayerIoPlan {
+        return self.partitionAndPinWithHint(layer_idx, expert_ids, weights, .{});
+    }
+
+    pub fn partitionAndPinWithHint(
+        self: *LrfuExpertCache,
+        layer_idx: usize,
+        expert_ids: []const u32,
+        weights: ?[]const u32,
+        hint: AccessScoringHint,
+    ) !LayerIoPlan {
         if (expert_ids.len > MAX_ACTIVE_EXPERTS) return error.TooManyActiveExperts;
         if (expert_ids.len > self.slots.len) return error.CacheSmallerThanActiveSet;
 
@@ -259,19 +274,31 @@ pub const LrfuExpertCache = struct {
 
         // Pass 1: lock in all resident hits first so they can never be chosen as
         // eviction victims for missing experts in the same layer.
-        const is_prefill_burst = (weights != null and expert_ids.len > 16);
-        var sum_w: u64 = 0;
-        if (is_prefill_burst) {
-            const ws = weights.?;
-            for (0..expert_ids.len) |i| sum_w += if (i < ws.len) @max(ws[i], 1) else 1;
+        const is_prefill_burst = switch (hint.mode) {
+            .decode_verify => false,
+            .wide_prefill => true,
+            .auto => (weights != null and expert_ids.len > 16),
+        };
+        var is_wide_prefill = false;
+        var burst_mean_w: f64 = 1.0;
+        switch (hint.mode) {
+            .decode_verify => {},
+            .wide_prefill => {
+                is_wide_prefill = true;
+                burst_mean_w = @max(hint.burst_mean_w, 1.0);
+            },
+            .auto => {
+                if (is_prefill_burst) {
+                    var sum_w: u64 = 0;
+                    const ws = weights.?;
+                    for (0..expert_ids.len) |i| sum_w += if (i < ws.len) @max(ws[i], 1) else 1;
+                    if (sum_w >= 128) {
+                        is_wide_prefill = true;
+                        burst_mean_w = @max(@as(f64, @floatFromInt(sum_w)) / @as(f64, @floatFromInt(expert_ids.len)), 1.0);
+                    }
+                }
+            },
         }
-        // Only true prefills (S*top_k >= 128, i.e. S >= 16) use relative-frequency
-        // probation; speculative tree verify (S <= 8, sum_w <= 64) retains decode scoring.
-        const is_wide_prefill = (is_prefill_burst and sum_w >= 128);
-        const burst_mean_w: f64 = if (is_wide_prefill)
-            @as(f64, @floatFromInt(sum_w)) / @as(f64, @floatFromInt(expert_ids.len))
-        else
-            1.0;
         var is_hit: [MAX_ACTIVE_EXPERTS]bool = [_]bool{false} ** MAX_ACTIVE_EXPERTS;
         for (expert_ids, 0..) |eid, i| {
             const key = ExpertKey{ .layer_idx = @intCast(layer_idx), .expert_id = eid };
@@ -1051,4 +1078,41 @@ test "LrfuExpertCache resident_map stays in lockstep across miss, eviction, pref
             try std.testing.expectEqual(expected, rmap[li * 8 + eid]);
         }
     }
+}
+
+test "LrfuExpertCache explicit scoring hints keep B=2 verify hot and prevent multi-wave score inversion" {
+    const alloc = std.testing.allocator;
+    var cache = try LrfuExpertCache.initWithConfig(alloc, .{
+        .n_slots = 64,
+        .expert_size = 16384,
+    });
+    defer cache.deinit();
+
+    // B=2 tree verify (L=16, top_k=8 -> sum_w=128) with .decode_verify keeps decode scoring (>1.0).
+    var verify_ids: [20]u32 = undefined;
+    var verify_wts: [20]u32 = undefined;
+    for (0..20) |i| {
+        verify_ids[i] = @intCast(i);
+        verify_wts[i] = if (i < 8) 12 else 3;
+    }
+    var pv = try cache.partitionAndPinWithHint(0, &verify_ids, &verify_wts, .{ .mode = .decode_verify });
+    cache.completeMissing(&pv, true);
+    cache.unpinPlan(&pv);
+    const s_verify_hot = cache.slots[pv.slot_for_expert[0]].score;
+    try std.testing.expect(s_verify_hot > 2.0);
+
+    // Multi-wave prefill with shared layer-wide burst_mean_w never gives wave-1 cold experts higher score than wave-0 hot experts.
+    const hint = AccessScoringHint{ .mode = .wide_prefill, .burst_mean_w = 8.0 };
+    const wave0_ids = [_]u32{ 100, 101 };
+    const wave0_wts = [_]u32{ 16, 8 };
+    var p0 = try cache.partitionAndPinWithHint(1, &wave0_ids, &wave0_wts, hint);
+    cache.completeMissing(&p0, true);
+    cache.unpinPlan(&p0);
+    const wave1_ids = [_]u32{ 102, 103 };
+    const wave1_wts = [_]u32{ 1, 1 };
+    var p1 = try cache.partitionAndPinWithHint(1, &wave1_ids, &wave1_wts, hint);
+    cache.completeMissing(&p1, true);
+    cache.unpinPlan(&p1);
+    try std.testing.expect(cache.slots[p0.slot_for_expert[0]].score > cache.slots[p1.slot_for_expert[0]].score);
+    try std.testing.expect(cache.slots[p0.slot_for_expert[1]].score >= cache.slots[p1.slot_for_expert[0]].score);
 }

@@ -1739,7 +1739,8 @@ pub const DmlxGraphEngine = struct {
         const total_h: u32 = @intCast(S * H);
         const res_tg: u32 = (total_h + 255) / 256;
 
-        const spec_eligible = (self.p_moe_pack_spec != null and S <= 8 and (!use_paged_kv or paged_new_blks == 0));
+        const spec_eligible = (self.p_moe_pack_spec != null and S <= 8 and
+            (!use_paged_kv or (paged_new_blks == 0 and self.paged_kv.?.mode != .tiered_nvme)));
         var spec_sess = if (self.stream_eng) |*se|
             se.beginSpecSession(@intCast(S), spec_eligible, 0)
         else

@@ -555,9 +555,8 @@ fn encodeGatedMlpQ4G64(
     };
     var ad = shim.Dispatch{
         .pso = act_pso,
-        .grid = .{ total, 1, 1 },
-        .tg = .{ @min(total, 256), 1, 1 },
-        .use_threads = 1,
+        .grid = .{ (total + 255) / 256, 1, 1 },
+        .tg = .{ 256, 1, 1 },
     };
     ad.setBuf(0, g.gated_scratch_g, 0);
     ad.setBuf(1, g.gated_scratch_u, 0);
@@ -735,11 +734,12 @@ pub export fn dmlx_prefill_gemm_encode_q4_g64_kstrided(
                 dispatches[0].setBytes(5, &sk_prm);
 
                 const n_vec4: u32 = (N + 3) / 4;
+                const red_tg_x: u32 = @min(@as(u32, 32), @max(n_vec4, 1));
+                const red_tg_y: u32 = @min(@as(u32, 8), @max(M, 1));
                 dispatches[1] = .{
                     .pso = g.pso_splitk_reduce,
-                    .grid = .{ n_vec4, M, 1 },
-                    .tg = .{ @min(@as(u32, 32), n_vec4), @min(@as(u32, 8), M), 1 },
-                    .use_threads = 1,
+                    .grid = .{ (n_vec4 + red_tg_x - 1) / red_tg_x, (M + red_tg_y - 1) / red_tg_y, 1 },
+                    .tg = .{ red_tg_x, red_tg_y, 1 },
                 };
                 dispatches[1].setBuf(0, part_buf, 0);
                 dispatches[1].setBuf(1, y_buf, y_off);

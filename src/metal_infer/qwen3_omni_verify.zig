@@ -1124,7 +1124,8 @@ fn omniDecodeStepImpl(
     const rope_theta: f32 = eng.rope_theta;
     const nl: usize = @intCast(eng.num_layers);
 
-    const spec_eligible = (eng.p_router_spec_check != null and eng.p_moe_down_combine_q4_stream_spec != null and (!use_paged_kv or !pkv_will_seal));
+    const spec_eligible = (eng.p_router_spec_check != null and eng.p_moe_down_combine_q4_stream_spec != null and
+        (!use_paged_kv or (!pkv_will_seal and eng.paged_kv.?.mode != .tiered_nvme)));
     var spec_sess = if (eng.stream_eng) |*se|
         se.beginSpecSession(1, spec_eligible, 0)
     else
@@ -1811,8 +1812,8 @@ fn thinkerPrefillImpl(eng: *ThinkerImpl, opts: ThinkerPrefillOpts) c_int {
     const nl: usize = @intCast(eng.num_layers);
 
     const pf_spec_eligible = (eng.p_router_spec_check != null and eng.p_moe_down_combine_q4_batch_stream_spec != null and
-        B <= 8 and !use_moe_mma and n_spans == 0 and opts.tap_layer < 0 and
-        (!use_paged_kv or is_verify_chain));
+        B <= 8 and !use_moe_mma and n_spans == 0 and opts.tap_layer < 0 and opts.compute_last_logits != 0 and
+        (!use_paged_kv or (is_verify_chain and eng.paged_kv.?.mode != .tiered_nvme)));
     var spec_sess = if (eng.stream_eng) |*se|
         se.beginSpecSession(B, pf_spec_eligible, 0)
     else

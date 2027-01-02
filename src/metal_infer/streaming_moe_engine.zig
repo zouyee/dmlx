@@ -13,9 +13,9 @@
 //! - Zero-replay speculative single-CB execution via indirect command gating
 //!   (`dmlx_mtl_enc_set_indirect_gate`), post-CB LRFU hit accounting, and adaptive
 //!   EMA run-length gating with cooldown probing.
-//! - Roomy-vs-tight lookahead policy (multi-token consensus filtering `weight >= 2`
-//!   on >=60% caches, zero warm-decode thrashing on <=24 GB caches) and non-blocking
-//!   cancel-queued prefetch reaping.
+//! - Bounded lookahead prefetch during prefill and cold decode (`free_len > 0`),
+//!   skipping speculative lookahead once warm caches fill to avoid hot-set
+//!   thrashing, paired with non-blocking cancel-queued prefetch reaping.
 //! - Wave-tiled resident/missing GPU-NVMe overlap and pipelined final-wave CB handoff.
 
 const std = @import("std");
@@ -85,7 +85,6 @@ pub const StreamingMoeEngine = struct {
 
     pub const LookaheadPolicy = struct {
         enabled: bool = false,
-        warm_high_conf: bool = false,
         pf_cap: usize = 0,
     };
 
@@ -133,12 +132,10 @@ pub const StreamingMoeEngine = struct {
             .lookahead_enabled = lookahead_enabled,
             .prof_enabled = runtime_config.streamingMoeProf(),
         };
-        errdefer self.deinit();
 
-        // Pin DMA slab in MTLResidencySet on >16 GB hosts to eliminate per-CB page-table
-        // attachment overhead across multi-CB sweeps while staying inside 16 GB wired limits.
-        const slab_rl: ?*vc.ResidencyList = if (memory_mod.getSystemMemoryBytes() > 16 * 1024 * 1024 * 1024) rl else null;
-        self.slab = vc.wrapPtr(dev, slab_ptr, slab_bytes, slab_rl);
+        // Allocate all buffers before registering with `rl` so partial failures never
+        // leave released MTLBuffer pointers inside the caller's ResidencyList.
+        self.slab = vc.wrapPtr(dev, slab_ptr, slab_bytes, null);
         if (self.slab.buf == null) return null;
 
         if (!vc.allocBufs(dev, &.{
@@ -149,9 +146,23 @@ pub const StreamingMoeEngine = struct {
             .{ .slot = &self.b_indirect_saved, .bytes = INDIRECT_SAVED_U32S * @sizeOf(u32), .private = false },
             .{ .slot = &self.b_trace_cnt, .bytes = num_layers * num_experts, .private = false },
             .{ .slot = &self.b_la_counts, .bytes = num_experts * @sizeOf(u32), .private = false },
-        }, rl)) {
-            self.deinit();
+        }, null)) {
+            vc.releasePrefixedFields(&self, "b_");
+            self.slab.deinit();
             return null;
+        }
+
+        if (rl) |rlist| {
+            // Pin DMA slab in MTLResidencySet on >16 GB hosts to eliminate per-CB page-table
+            // attachment overhead across multi-CB sweeps while staying inside 16 GB wired limits.
+            if (memory_mod.getSystemMemoryBytes() > 16 * 1024 * 1024 * 1024) {
+                rlist.addSlice(self.slab);
+            }
+            inline for (@typeInfo(StreamingMoeEngine).@"struct".fields) |f| {
+                if (comptime std.mem.startsWith(u8, f.name, "b_") and f.type == ?*anyopaque) {
+                    rlist.add(@field(self, f.name));
+                }
+            }
         }
 
         const rmap = vc.bufPtr(u32, self.b_resident_map)[0 .. num_layers * num_experts];
@@ -289,13 +300,11 @@ pub const StreamingMoeEngine = struct {
             24;
         return .{
             .enabled = true,
-            .warm_high_conf = false,
             .pf_cap = pf_cap,
         };
     }
 
-    /// Rank lookahead counts from `b_la_counts` descending by frequency, applying
-    /// multi-token consensus filtering (`weight >= 2`) on warm speculative verify.
+    /// Rank lookahead counts from `b_la_counts` descending by frequency.
     pub fn rankLookahead(
         self: *const StreamingMoeEngine,
         pol: LookaheadPolicy,
@@ -304,13 +313,7 @@ pub const StreamingMoeEngine = struct {
     ) usize {
         if (!pol.enabled) return 0;
         const counts = vc.bufConstPtr(u32, self.b_la_counts)[0..self.num_experts];
-        var n = streaming_mod.rankCountsDescendingWeighted(counts, out_ids, out_weights);
-        if (pol.warm_high_conf) {
-            var keep: usize = 0;
-            while (keep < n and out_weights[keep] >= 3) : (keep += 1) {}
-            n = keep;
-        }
-        return n;
+        return streaming_mod.rankCountsDescendingWeighted(counts, out_ids, out_weights);
     }
 
     /// Begin an adaptive zero-replay speculative execution session for a forward pass.
@@ -552,10 +555,27 @@ pub const StreamingMoeEngine = struct {
             shim.release(&enc_comb);
             if (mtl.dmlx_mtl_cmdbuf_commit_and_wait(cb_comb, "dmlx_stream_empty_comb") != 0) return -1;
         } else {
-            const wave_cap: usize = if (active_ids.len <= slot_cap)
+            const max_wave = @min(slot_cap, streaming_mod.MAX_ACTIVE_EXPERTS);
+            const wave_cap: usize = if (active_ids.len <= max_wave)
                 @max(active_ids.len, 1)
             else
-                @min(slot_cap, @max(@as(usize, 8), slot_cap / 2));
+                @min(max_wave, @max(@as(usize, 8), max_wave / 2));
+            // Compute layer-wide scoring hint before wave splitting so multi-wave layers share
+            // one mean weight and B>=2 tree verify (L=16, sum_w=128) retains decode scoring.
+            const scoring_hint: streaming_mod.AccessScoringHint = blk_hint: {
+                if (!is_multi_prefill or active_ids.len <= 16) {
+                    break :blk_hint .{ .mode = .decode_verify };
+                }
+                var sum_w: u64 = 0;
+                for (0..active_ids.len) |i| {
+                    sum_w += if (i < active_weights.len) @max(active_weights[i], 1) else 1;
+                }
+                if (sum_w < 128) break :blk_hint .{ .mode = .decode_verify };
+                break :blk_hint .{
+                    .mode = .wide_prefill,
+                    .burst_mean_w = @as(f64, @floatFromInt(sum_w)) / @as(f64, @floatFromInt(active_ids.len)),
+                };
+            };
             var sh_encoded = !has_shared;
             var w_off: usize = 0;
             while (w_off < active_ids.len) {
@@ -564,7 +584,7 @@ pub const StreamingMoeEngine = struct {
                 const wave_ids = active_ids[w_off..w_end];
                 const wave_weights = active_weights[w_off..w_end];
 
-                var handle = self.exec.beginLayerWeightedEx(li, wave_ids, wave_weights, true) catch return -1;
+                var handle = self.exec.beginLayerWithHint(li, wave_ids, wave_weights, true, scoring_hint) catch return -1;
                 var handle_owned = true;
                 defer if (handle_owned) self.exec.endLayer(&handle);
 
@@ -765,7 +785,7 @@ test "StreamingMoeEngine: lookahead policy, resident_map lifecycle, and EMA cool
     try std.testing.expect(!eng.lookaheadPolicy(0, 1, false).enabled);
     try std.testing.expect(!eng.lookaheadPolicy(0, 6, false).enabled);
     const p_pf = eng.lookaheadPolicy(0, 64, true);
-    try std.testing.expect(p_pf.enabled and !p_pf.warm_high_conf and p_pf.pf_cap == 24);
+    try std.testing.expect(p_pf.enabled and p_pf.pf_cap == 24);
     const la_buf = vc.bufPtr(u32, eng.b_la_counts)[0..16];
     @memset(la_buf, 0);
     la_buf[3] = 4;

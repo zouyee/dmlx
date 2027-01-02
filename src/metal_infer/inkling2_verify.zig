@@ -1303,6 +1303,17 @@ const Ink2StreamPinned = struct {
             self.se = null;
         }
     }
+
+    fn cleanupDrain(self: *Ink2StreamPinned) void {
+        if (self.handle) |*ph| {
+            if (self.se) |se| {
+                vc.drainQueue(se.queue);
+                se.exec.endLayer(ph);
+            }
+            self.handle = null;
+            self.se = null;
+        }
+    }
 };
 
 fn collectInk2ActiveFromMeta(meta_buf: ?*anyopaque, active_ids: *[128]u32, active_weights: *[128]u32) struct { n_active: usize, n_tiles: u32 } {
@@ -2351,7 +2362,7 @@ fn verifyTreeBatchImpl(
     var prof = Ink2Prof{ .enabled = runtime_config.decodeProfEnabled() };
 
     var prev_pinned = Ink2StreamPinned{};
-    defer prev_pinned.release();
+    defer prev_pinned.cleanupDrain();
 
     var cb: ?*anyopaque = mtl.dmlx_mtl_cmdbuf_create(eng.queue, if (eng.is_streaming_moe) 0 else 1) orelse return -1;
     defer shim.release(&cb);
@@ -2385,7 +2396,9 @@ fn verifyTreeBatchImpl(
         } else {
             if (eng.stream_nvfp4) |*s| s.exec.reapPrefetchCancelQueued();
             if (eng.stream_mxfp8) |*s| s.exec.reapPrefetchCancelQueued();
-            spec_sess.active = primary_se.isSpecWarm();
+            const nv_warm = if (eng.stream_nvfp4) |*s| s.isSpecWarm() else true;
+            const mx_warm = if (eng.stream_mxfp8) |*s| s.isSpecWarm() else true;
+            spec_sess.active = nv_warm and mx_warm;
             if (primary_se.prof_enabled) {
                 if (spec_sess.active) primary_se.prof.spec_sessions_started += 1 else primary_se.prof.spec_sessions_cold += 1;
             }
@@ -3948,7 +3961,7 @@ pub export fn inkling2_native_prefill_chunk(
     const enc_conc: i32 = if (prof.enabled) 0 else 1;
     const t0 = vc.nowMs();
     var prev_pinned = Ink2StreamPinned{};
-    defer prev_pinned.release();
+    defer prev_pinned.cleanupDrain();
 
     var cb: ?*anyopaque = mtl.dmlx_mtl_cmdbuf_create(eng.queue, if (eng.is_streaming_moe) 0 else 1) orelse return -1;
     defer shim.release(&cb);

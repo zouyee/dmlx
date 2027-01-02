@@ -4084,7 +4084,12 @@ kernel void ink2_la_router_topk8_counts(
         #pragma clang loop unroll(full)
         for (uint j = 0u; j < 4u; ++j) {
             const uint e = lane + j * 32u;
-            const float b = dmlx_sigmoid(lr[e]) + rbias[e];
+            const float raw_l = lr[e];
+            const bool bad_l = ((as_type<uint>(raw_l) & 0x7F800000u) == 0x7F800000u) && ((as_type<uint>(raw_l) & 0x007FFFFFu) != 0u);
+            const float s = bad_l ? 0.0f : dmlx_sigmoid(raw_l);
+            const float rb = rbias[e];
+            const bool bad_rb = ((as_type<uint>(rb) & 0x7F800000u) == 0x7F800000u) && ((as_type<uint>(rb) & 0x007FFFFFu) != 0u);
+            const float b = s + (bad_rb ? 0.0f : rb);
             const bool bad_b = ((as_type<uint>(b) & 0x7F800000u) == 0x7F800000u) && ((as_type<uint>(b) & 0x007FFFFFu) != 0u);
             bia[j] = bad_b ? -FLT_MAX : b;
         }

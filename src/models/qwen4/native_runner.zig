@@ -529,7 +529,7 @@ pub const Qwen4NativeRunner = struct {
         self.pending_prefix_last_hidden = .{0} ** 2048;
         var cal_profile_buf: [24]u8 = undefined;
         const cal_profile = if (self.streaming_moe) |st|
-            native_spec.NativeCalibration.formatStreamingProfileTag(&cal_profile_buf, st.cache.slots.len, self.weights.layers.len * 256)
+            native_spec.NativeCalibration.formatStreamingProfileTag(&cal_profile_buf, st.cache.slots.len, self.weights.layers.len * @as(usize, self.weights.cfg.num_experts))
         else
             "";
         self.spec = native_spec.NativeSpecPlanner.initWithCalibrationProfile(allocator, 7, model_path, cal_profile);
@@ -1335,7 +1335,7 @@ pub const Qwen4NativeRunner = struct {
 
     fn effectiveStreamingDraftCap(self: *const Qwen4NativeRunner, base_max: usize) usize {
         const st = self.streaming_moe orelse return base_max;
-        return expert_residency.recommendSpecDraftCap(st.cache.slots.len, self.weights.layers.len * 256, base_max);
+        return expert_residency.recommendSpecDraftCap(st.cache.slots.len, self.weights.layers.len * @as(usize, self.weights.cfg.num_experts), base_max);
     }
 
     fn stepSpeculativeImpl(
