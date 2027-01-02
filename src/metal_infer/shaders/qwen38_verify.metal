@@ -911,7 +911,7 @@ inline void q38_sdpa_verify_dense_impl(
             ml_part[((split * 24 + qh) * 8 + int(ltid)) * 2 + 1] = st_l[q_local * 8u + ltid];
         }
     } else if (fm < L) {
-        const float inv_total = 1.0f / st_l[fm];
+        const float inv_total = (st_l[fm] > 0.0f) ? (1.0f / st_l[fm]) : 0.0f;
         const uint col_base = uint(sg) * 64u + uint(fn);
         const device bfloat16_t* gb = q_pack + (uint(fm) * 24u + uint(qh)) * 512u + 256u + col_base;
         device half* ob = out + (uint(fm) * 24u + uint(qh)) * 256u + col_base;
@@ -1105,7 +1105,7 @@ kernel void q38_sdpa_verify_combine(
         total += w * ml_part[idx * 2 + 1];
         acc += w * o_part[idx * D + d];
     }
-    const float av = float(bfloat16_t(acc / total));
+    const float av = float(bfloat16_t((total > 0.0f) ? (acc / total) : 0.0f));
     const float gv = float(q_pack[(uint(r) * 24u + uint(qh)) * 512u + 256u + d]);
     out[(uint(r) * 24u + uint(qh)) * 256u + d] = half(bfloat16_t(av * (1.0f / (1.0f + exp(-gv)))));
 }

@@ -702,7 +702,8 @@ pub const KvPipelines = struct {
                 const q_per_tg: i32 = if (head_dim == 512) 8 else 16;
                 const q_groups: u32 = @intCast(@divTrunc(total_q + q_per_tg - 1, q_per_tg));
                 // Tighten TG size on 0-B TG direct paths when a single q_group uses fewer than 8 SGs.
-                const is_direct = (head_dim == 128 or head_dim == 256) or (head_dim == 512 and layer.format == .bf16 and same_kv);
+                const is_direct = (head_dim == 128 or head_dim == 256) or
+                    (head_dim == 512 and layer.format == .bf16 and same_kv and self.pso_tree_flash_bf16_hd512_keqv != null);
                 const q_per_sg: i32 = if (head_dim == 512) 1 else 2;
                 const tg_x: u32 = if (is_direct and q_groups == 1)
                     @intCast(@max(@as(i32, 1), @min(@as(i32, 8), @divTrunc(total_q + q_per_sg - 1, q_per_sg))) * 32)

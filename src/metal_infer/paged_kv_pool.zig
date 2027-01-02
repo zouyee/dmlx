@@ -34,7 +34,7 @@ extern "c" fn free(ptr: ?*anyopaque) void;
 pub const BLOCK_TOKENS: u32 = 16;
 pub const CHUNK_SLOTS: u32 = 64; // 64 * 16 = 1024 tokens per incremental 16 KiB-aligned chunk
 pub const SUPER_BOX_STRIDE: u32 = 64; // 64 blocks = 1024 tokens per Super-Box
-pub const MAX_CHUNKS: usize = 1024; // up to 65,536 slots = 1,048,576 tokens
+pub const MAX_CHUNKS: usize = 4096; // up to 262,144 slots = 4,194,304 tokens (matches shader bounds)
 pub const MAX_SESSIONS: usize = 8; // concurrent KV sessions sharing one physical PageChunk pool
 pub const COLD_SENTINEL: u32 = 0xFFFF_FFFF;
 pub const VM_PAGE_ALIGN: usize = 16384; // Apple Silicon 16 KiB VM page size

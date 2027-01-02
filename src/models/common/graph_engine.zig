@@ -426,6 +426,7 @@ pub const DmlxGraphEngine = struct {
     b_logits: DmlxBuf = .{},
     b_argmax: DmlxBuf = .{},
     dummy_norm: DmlxBuf = .{},
+    rope_turns_buf: DmlxBuf = .{},
 
     // MoE scratch buffers (allocated only when `plan.has_moe`)
     b_router_logits: DmlxBuf = .{},
@@ -872,6 +873,17 @@ pub const DmlxGraphEngine = struct {
         }
 
         self.dummy_norm = try rt.allocBuf(plan.max_head_dim * @sizeOf(f32), false);
+        self.rope_turns_buf = try rt.allocBuf(@max(recipe.layers.len, 1) * 256 * @sizeOf(u64), false);
+        {
+            const turns = self.rope_turns_buf.asSlice(u64);
+            @memset(turns, 0);
+            for (recipe.layers, 0..) |lr, li| {
+                if (lr.rope_dim >= 2) {
+                    const half_r = @min(lr.rope_dim / 2, 256);
+                    vc.fillRopeTurnsQ64(turns[li * 256 .. li * 256 + half_r], lr.rope_dim, lr.rope_theta);
+                }
+            }
+        }
         if (plan.has_moe) {
             self.moe_dummy_f32 = try rt.allocBuf(@max(plan.max_experts, @as(usize, 64)) * @sizeOf(f32), false);
             @memset(self.moe_dummy_f32.asSlice(f32), 0.0);
@@ -1239,6 +1251,9 @@ pub const DmlxGraphEngine = struct {
         if (self.paged_kv) |pkv| {
             freed += pkv.reclaimEmptyChunks(paged_kv_mod.PagedKvStore.WARM_CHUNKS_ON_RESET);
         }
+        if (self.streaming_exec) |st| {
+            freed += st.trimToFloor();
+        }
         return freed;
     }
 
@@ -1254,6 +1269,7 @@ pub const DmlxGraphEngine = struct {
         self.paged_kv_engaged_mask = 0;
         self.freeScratch();
         self.rt.freeBuf(&self.dummy_norm);
+        self.rt.freeBuf(&self.rope_turns_buf);
         self.rt.freeBuf(&self.moe_dummy_f32);
         for (self.layers) |*lw| {
             unregisterKvResidency(self.rt, &lw.kv);
@@ -1832,6 +1848,7 @@ pub const DmlxGraphEngine = struct {
                                 .eps = self.recipe.rms_norm_eps,
                                 .rope_theta = lr.rope_theta,
                             },
+                            vc.bo(self.rope_turns_buf.raw.mtl_buf, li * 256 * @sizeOf(u64)),
                         }, .{ nh_u + nkv_u, rows, 1 }, .{ 256, 1, 1 });
                         ce.runTg(self.paged_psos.p_wht_rows, .{ self.b_q.raw.mtl_buf, self.b_paged_q_rot.raw.mtl_buf, nh_u, rows, @as(u32, 1) }, .{ nh_u, rows, 1 }, .{ self.paged_psos.tgWidth(), 1, 1 });
                         ce.runTg(self.paged_psos.p_wht_rows, .{ vc.bo(scr.b_k_stage, @as(usize, tail_len) * row_kv_bytes), vc.bo(scr.b_tk_rot, @as(usize, tail_len) * row_kv_bytes), nkv_u, rows, @as(u32, 1) }, .{ nkv_u, rows, 1 }, .{ self.paged_psos.tgWidth(), 1, 1 });
@@ -1872,6 +1889,7 @@ pub const DmlxGraphEngine = struct {
                                 .eps = self.recipe.rms_norm_eps,
                                 .rope_theta = lr.rope_theta,
                             },
+                            vc.bo(self.rope_turns_buf.raw.mtl_buf, li * 256 * @sizeOf(u64)),
                         }, .{ nh_u + nkv_u, rows, 1 }, .{ 256, 1, 1 });
                         ce.runTg(self.paged_psos.p_wht_rows, .{ self.b_q.raw.mtl_buf, self.b_paged_q_rot.raw.mtl_buf, nh_u, rows, @as(u32, 1) }, .{ nh_u, rows, 1 }, .{ self.paged_psos.tgWidth(), 1, 1 });
                         ce.runTg(self.paged_psos.p_wht_rows, .{ vc.bo(sly.b_tail_k, @as(usize, tail_len) * row_kv_bytes), vc.bo(sly.b_tail_k, @as(usize, rot_row0 + tail_len) * row_kv_bytes), nkv_u, rows, @as(u32, 1) }, .{ nkv_u, rows, 1 }, .{ self.paged_psos.tgWidth(), 1, 1 });
@@ -1915,6 +1933,7 @@ pub const DmlxGraphEngine = struct {
                             .eps = self.recipe.rms_norm_eps,
                             .rope_theta = lr.rope_theta,
                         },
+                        vc.bo(self.rope_turns_buf.raw.mtl_buf, li * 256 * @sizeOf(u64)),
                     }, .{ @intCast(lr.n_heads + lr.n_kv_heads), @intCast(S), 1 }, .{ 256, 1, 1 });
 
                     // GQA causal attention:

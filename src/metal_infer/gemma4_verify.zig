@@ -151,6 +151,7 @@ const G4LayerBuf = struct {
     num_kv_heads: i32 = 0,
     rope_rot_pairs: i32 = 0,
     rope_theta: f32 = 0.0,
+    rope_turns_off: usize = 0,
     layer_scalar: f32 = 1.0,
     input_ln: vc.BufSlice = .{},
     post_attn_ln: vc.BufSlice = .{},
@@ -253,6 +254,7 @@ const Gemma4EngineImpl = struct {
     prof_flag: bool = false,
     prof_calls: i32 = 0,
     b_dummy: ?*anyopaque = null,
+    b_rope_turns: ?*anyopaque = null,
     b_tok_ids: ?*anyopaque = null,
     b_pos: ?*anyopaque = null,
     b_bidir: ?*anyopaque = null,
@@ -1063,6 +1065,7 @@ fn encodeQkNormRopeKv(
     d.setBuf(12, kv.k_meta orelse e.b_dummy, 0);
     d.setBuf(13, kv.v_data, 0);
     d.setBuf(14, kv.v_meta orelse e.b_dummy, 0);
+    d.setBuf(15, e.b_rope_turns, lb.rope_turns_off);
     shim.dispatch(enc, &d);
     return kv_wfmt != 0;
 }
@@ -1157,6 +1160,7 @@ fn encodeQkNormRopeKvPaged(
     d.setBuf(12, e.b_dummy, 0);
     d.setBuf(13, dst_v, 0);
     d.setBuf(14, e.b_dummy, 0);
+    d.setBuf(15, e.b_rope_turns, lb.rope_turns_off);
     shim.dispatch(enc, &d);
 }
 
@@ -2001,6 +2005,18 @@ pub export fn gemma4_native_create(desc_opt: ?*const Gemma4ModelDesc) callconv(.
     const max_kvdu: usize = @intCast(e.max_kv_dim);
 
     e.b_dummy = vc.allocShared(dev.?, 64, &rl);
+    e.b_rope_turns = vc.allocShared(dev.?, nl * 256 * @sizeOf(u64), &rl);
+    if (e.b_rope_turns) |rt_buf| {
+        const turns_ptr = vc.bufPtr(u64, rt_buf);
+        for (0..nl) |li| {
+            const lb = &e.layers[li];
+            lb.rope_turns_off = li * 256 * @sizeOf(u64);
+            const row = turns_ptr[li * 256 .. (li + 1) * 256];
+            @memset(row, 0);
+            const hd_u: usize = @intCast(lb.head_dim);
+            vc.fillRopeTurnsQ64(row[0 .. hd_u / 2], hd_u, lb.rope_theta);
+        }
+    }
     e.b_tok_ids = vc.allocShared(dev.?, G4_MAX_BATCH * @sizeOf(u32), &rl);
     e.b_pos = vc.allocShared(dev.?, G4_MAX_BATCH * @sizeOf(i32), &rl);
     e.b_bidir = vc.allocShared(dev.?, G4_MAX_BATCH * @sizeOf(i32), &rl);
@@ -2032,7 +2048,7 @@ pub export fn gemma4_native_create(desc_opt: ?*const Gemma4ModelDesc) callconv(.
         return null;
     };
 
-    if (e.b_dummy == null or e.b_h == null or e.b_norm == null or e.b_q_raw == null or
+    if (e.b_dummy == null or e.b_rope_turns == null or e.b_h == null or e.b_norm == null or e.b_q_raw == null or
         e.b_q_f32 == null or e.b_q_bf16 == null or e.b_attn_out == null or
         e.b_mlp_act == null or e.b_argmax_out == null or e.b_sample_kpos == null)
     {

@@ -1888,9 +1888,11 @@ static inline void dmlx_kv_compact_q8_impl(
         device uchar* db = (plane == 0u) ? k_data : v_data;
         device uint* mb = (plane == 0u) ? k_meta : v_meta;
         for (uint i = 0u; i < n; ++i) {
-            const uint sp = old_len + uint(path[i]);
-            tg_d[i * 256u + d] = (sp < cap) ? db[(hbase + (size_t)sp) * 256u + d] : 0;
-            if (do_m) tg_m[i * 8u + g] = (sp < cap) ? mb[(hbase + (size_t)sp) * 8u + g] : 0u;
+            const int pi = path[i];
+            const bool ok = (pi >= 0) && (old_len + uint(pi) < cap);
+            const uint sp = ok ? (old_len + uint(pi)) : 0u;
+            tg_d[i * 256u + d] = ok ? db[(hbase + (size_t)sp) * 256u + d] : 0;
+            if (do_m) tg_m[i * 8u + g] = ok ? mb[(hbase + (size_t)sp) * 8u + g] : 0u;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);
         for (uint i = 0u; i < n; ++i) {

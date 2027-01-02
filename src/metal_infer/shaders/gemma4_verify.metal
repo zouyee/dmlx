@@ -264,6 +264,7 @@ kernel void g4_qk_norm_rope_v_norm(
     device bfloat2 *kv_k_meta       [[buffer(12)]],
     device void *kv_v_data          [[buffer(13)]],
     device bfloat2 *kv_v_meta       [[buffer(14)]],
+    device const ulong *rope_turns  [[buffer(15)]],
     uint2 tgid                      [[threadgroup_position_in_grid]],
     uint d                          [[thread_index_in_threadgroup]],
     uint2 tgs                       [[threads_per_threadgroup]])
@@ -303,10 +304,9 @@ kernel void g4_qk_norm_rope_v_norm(
     float out_v = s_norm[d];
     if (di < p.rot_pairs || (di >= half_d && di < half_d + p.rot_pairs)) {
         const int pair = (di < half_d) ? di : (di - half_d);
-        const float inv_freq = metal::precise::pow(p.rope_theta, -float(2 * pair) / float(hd));
-        const float ang = float(pos_buf[t]) * inv_freq;
-        const float cs = metal::precise::cos(ang);
-        const float sn = metal::precise::sin(ang);
+        const float ang = dmlx_rope_angle_q64(uint(max(pos_buf[t], 0)), rope_turns[pair]);
+        float cs;
+        const float sn = metal::precise::sincos(ang, cs);
         const float x0 = s_norm[pair];
         const float x1 = s_norm[pair + half_d];
         out_v = (di < half_d) ? (x0 * cs - x1 * sn) : (x1 * cs + x0 * sn);

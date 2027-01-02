@@ -159,35 +159,36 @@ fn copyToMetal(dev: *anyopaque, bytes: []const u8) !*anyopaque {
 }
 
 /// Exact DeepSeek-V4 YaRN tail RoPE frequencies (`base=10000`, `factor=16`,
-/// `beta_fast=32`, `beta_slow=1`, `orig_max=65536`).
+/// `beta_fast=32`, `beta_slow=1`, `orig_max=65536`), computed in f64 with 2*pi
+/// range reduction so phase accuracy holds through 1M+ tokens.
 pub fn yarnCosSin(pos: usize, rope_dim: usize, cos_out: []f32, sin_out: []f32) void {
-    const base: f32 = 10000.0;
-    const factor: f32 = 16.0;
-    const beta_fast: f32 = 32.0;
-    const beta_slow: f32 = 1.0;
-    const orig_max: f32 = 65536.0;
-    const pi: f32 = 3.14159265358979323846;
+    const base: f64 = 10000.0;
+    const factor: f64 = 16.0;
+    const beta_fast: f64 = 32.0;
+    const beta_slow: f64 = 1.0;
+    const orig_max: f64 = 65536.0;
+    const two_pi: f64 = 2.0 * std.math.pi;
 
     const half = rope_dim / 2;
-    const rdim: f32 = @floatFromInt(rope_dim);
-    const cd_fast = rdim * @log(orig_max / (beta_fast * 2.0 * pi)) / (2.0 * @log(base));
-    const cd_slow = rdim * @log(orig_max / (beta_slow * 2.0 * pi)) / (2.0 * @log(base));
-    const low: i32 = @intFromFloat(@max(@as(f32, 0.0), @floor(cd_fast)));
+    const rdim: f64 = @floatFromInt(rope_dim);
+    const cd_fast = rdim * @log(orig_max / (beta_fast * two_pi)) / (2.0 * @log(base));
+    const cd_slow = rdim * @log(orig_max / (beta_slow * two_pi)) / (2.0 * @log(base));
+    const low: i32 = @intFromFloat(@max(@as(f64, 0.0), @floor(cd_fast)));
     const high: i32 = @intFromFloat(@min(rdim - 1.0, @ceil(cd_slow)));
 
-    const fpos: f32 = @floatFromInt(pos);
+    const fpos: f64 = @floatFromInt(pos);
     for (0..half) |i| {
-        const fi: f32 = @floatFromInt(i);
-        var freq = 1.0 / std.math.pow(f32, base, (2.0 * fi) / rdim);
-        const ramp: f32 = if (low == high)
+        const fi: f64 = @floatFromInt(i);
+        var freq = 1.0 / std.math.pow(f64, base, (2.0 * fi) / rdim);
+        const ramp: f64 = if (low == high)
             (if (@as(i32, @intCast(i)) <= low) 0.0 else 1.0)
         else
-            std.math.clamp((fi - @as(f32, @floatFromInt(low))) / @as(f32, @floatFromInt(high - low)), 0.0, 1.0);
+            std.math.clamp((fi - @as(f64, @floatFromInt(low))) / @as(f64, @floatFromInt(high - low)), 0.0, 1.0);
         const smooth = 1.0 - ramp;
         freq = (freq / factor) * (1.0 - smooth) + freq * smooth;
-        const ang = fpos * freq;
-        cos_out[i] = @cos(ang);
-        sin_out[i] = @sin(ang);
+        const ang = @rem(fpos * freq, two_pi);
+        cos_out[i] = @floatCast(@cos(ang));
+        sin_out[i] = @floatCast(@sin(ang));
     }
 }
 

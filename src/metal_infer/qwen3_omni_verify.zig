@@ -303,6 +303,7 @@ const ThinkerImpl = struct {
     b_moe_mid: ?*anyopaque = null,
     b_moe_pair_out: ?*anyopaque = null,
     b_la_logits: ?*anyopaque = null,
+    b_rope_turns: ?*anyopaque = null,
     b_logits: ?*anyopaque = null,
     stream_eng: ?stream_eng_mod.StreamingMoeEngine = null,
     b_batch_toks: ?*anyopaque = null,
@@ -614,6 +615,8 @@ pub export fn qwen3_omni_native_create(desc_opt: ?*const Qwen3OmniModelDesc) cal
     eng.b_batch_kv_start = vc.allocShared(dev, OMNI_MAX_BATCH * @sizeOf(i32), &res);
     eng.b_batch_rope = vc.allocShared(dev, OMNI_MAX_BATCH * @sizeOf(i32), &res);
     eng.b_argmax_tok = vc.allocShared(dev, OMNI_MAX_BATCH * @sizeOf(u32), &res);
+    eng.b_rope_turns = vc.allocShared(dev, 64 * @sizeOf(u64), &res);
+    if (eng.b_rope_turns) |rt_buf| vc.fillRopeTurnsQ64(vc.bufPtr(u64, rt_buf)[0..64], 128, eng.rope_theta);
 
     eng.paged_kv_enabled = (desc.kv_compress_q8 != 0) and runtime_config.pagedKvEnabled();
     eng.paged_kv_max_seq = if (desc.kv_max_seq > 0) @intCast(desc.kv_max_seq) else 262_144;
@@ -1121,7 +1124,6 @@ fn omniDecodeStepImpl(
     const u_pos: u32 = @intCast(pos);
     const kv_len: u32 = @intCast(pos + 1);
     const eps: f32 = eng.rms_norm_eps;
-    const rope_theta: f32 = eng.rope_theta;
     const nl: usize = @intCast(eng.num_layers);
 
     const spec_eligible = (eng.p_router_spec_check != null and eng.p_moe_down_combine_q4_stream_spec != null and
@@ -1154,10 +1156,10 @@ fn omniDecodeStepImpl(
                     pkv_tail_len,
                     @intCast(paged_kv_mod.PagedKvLayer.TAIL_ROT_ROW0 + pkv_tail_len),
                     @bitCast(rope_pos),
-                    @bitCast(rope_theta),
+                    0,
                     @bitCast(eps),
                 };
-                ce.runTg(eng.p_qk_norm_rope_tail_hq8, .{ eng.b_qkv, ml.q_norm, ml.k_norm, eng.b_q_rope, sly.b_tail_k, sly.b_tail_v, sly.b_tail_k, sly.b_tail_v, tail_prm }, .{ 36, 1, 1 }, .{ 128, 1, 1 });
+                ce.runTg(eng.p_qk_norm_rope_tail_hq8, .{ eng.b_qkv, ml.q_norm, ml.k_norm, eng.b_q_rope, sly.b_tail_k, sly.b_tail_v, sly.b_tail_k, sly.b_tail_v, tail_prm, eng.b_rope_turns }, .{ 36, 1, 1 }, .{ 128, 1, 1 });
 
                 if (!pkv.encodeSessionSdpaTiled(
                     pslot,
@@ -1198,7 +1200,7 @@ fn omniDecodeStepImpl(
                 const kv_cap: u32 = @intCast(kv.kv_cap);
                 if (k_sl.buf == null or v_sl.buf == null or pos >= kv.kv_cap) return -4;
 
-                ce.runTg(eng.p_qk_norm_rope_kvwrite, .{ eng.b_qkv, ml.q_norm, ml.k_norm, eng.b_q_rope, k_sl, v_sl, u_pos, kv_cap, rope_theta, eps, rope_pos }, .{ 36, 1, 1 }, .{ 128, 1, 1 });
+                ce.runTg(eng.p_qk_norm_rope_kvwrite, .{ eng.b_qkv, ml.q_norm, ml.k_norm, eng.b_q_rope, k_sl, v_sl, u_pos, kv_cap, eng.b_rope_turns, eps, rope_pos }, .{ 36, 1, 1 }, .{ 128, 1, 1 });
 
                 if (eng.gqa_decode != null and gqa_decode_mod.dmlx_gqa_decode_encode_bf16(eng.gqa_decode, enc.?, eng.b_q_rope, 0, k_sl.buf, k_sl.offset, v_sl.buf, v_sl.offset, eng.b_attn_out, 0, 32, 4, 128, kv_len, kv_cap, 0.08838834764831845) == 0) {
                     ce.reset();
@@ -1388,7 +1390,6 @@ pub export fn qwen3_omni_native_decode_batch(
     ce.runTg(eng.p_embed_q4_batch, .{ &eng.embed_tokens, eng.b_h, eng.b_batch_toks }, .{ 1, B, 1 }, .{ 256, 1, 1 });
 
     const eps: f32 = eng.rms_norm_eps;
-    const rope_theta: f32 = eng.rope_theta;
     const qkv_prm = [4]u32{ 2048, 5120, 0, B };
     const o_prm = [4]u32{ 4096, 2048, 1, B };
     const lm_prm = [4]u32{ 2048, @intCast(eng.vocab_size), 0, B };
@@ -1404,7 +1405,7 @@ pub export fn qwen3_omni_native_decode_batch(
         ce.runTg(eng.p_rmsnorm_batch, .{ eng.b_h, ml.input_ln, eng.b_normed, eps }, .{ 1, B, 1 }, .{ 256, 1, 1 });
         ce.runTg(eng.p_q4_gemv_batch, .{ eng.b_normed, &ml.qkv_proj, eng.b_qkv, qkv_prm }, .{ 640, 1, 1 }, .{ 128, 1, 1 });
 
-        ce.runTg(eng.p_qk_norm_rope_kvwrite_batch, .{ eng.b_qkv, ml.q_norm, ml.k_norm, eng.b_q_rope, k_sl, v_sl, eng.b_batch_pos, eng.b_batch_rope, kv_cap, rope_theta, eps }, .{ 36, B, 1 }, .{ 128, 1, 1 });
+        ce.runTg(eng.p_qk_norm_rope_kvwrite_batch, .{ eng.b_qkv, ml.q_norm, ml.k_norm, eng.b_q_rope, k_sl, v_sl, eng.b_batch_pos, eng.b_batch_rope, kv_cap, eng.b_rope_turns, eps }, .{ 36, B, 1 }, .{ 128, 1, 1 });
         ce.runTg(eng.p_gqa_decode_attn_batch, .{ eng.b_q_rope, k_sl, v_sl, eng.b_attn_out, eng.b_batch_pos, eng.b_batch_kv_start, kv_cap }, .{ 32, B, 1 }, .{ 128, 1, 1 });
 
         ce.runTg(eng.p_q4_gemv_batch, .{ eng.b_attn_out, &ml.o_proj, eng.b_h, o_prm }, .{ 256, 1, 1 }, .{ 128, 1, 1 });
@@ -1502,7 +1503,6 @@ pub fn qwen3_omni_native_decode_batch_paged(
     ce.runTg(eng.p_embed_q4_batch, .{ &eng.embed_tokens, eng.b_h, eng.b_batch_toks }, .{ 1, B, 1 }, .{ 256, 1, 1 });
 
     const eps: f32 = eng.rms_norm_eps;
-    const rope_theta: f32 = eng.rope_theta;
     const qkv_prm = [4]u32{ 2048, 5120, 0, B };
     const o_prm = [4]u32{ 4096, 2048, 1, B };
     const n_vocab: u32 = @intCast(eng.vocab_size);
@@ -1522,12 +1522,12 @@ pub fn qwen3_omni_native_decode_batch_paged(
                 tail_lens[bi],
                 @intCast(paged_kv_mod.PagedKvLayer.TAIL_ROT_ROW0 + tail_lens[bi]),
                 @bitCast(rope_positions[bi]),
-                @bitCast(rope_theta),
+                0,
                 @bitCast(eps),
             };
             const qkv_off: usize = bi * 5120 * 2;
             const q_off: usize = bi * 4096 * 2;
-            ce.runTg(eng.p_qk_norm_rope_tail_hq8, .{ vc.bo(eng.b_qkv, qkv_off), ml.q_norm, ml.k_norm, vc.bo(eng.b_q_rope, q_off), sly.b_tail_k, sly.b_tail_v, sly.b_tail_k, sly.b_tail_v, tail_prm }, .{ 36, 1, 1 }, .{ 128, 1, 1 });
+            ce.runTg(eng.p_qk_norm_rope_tail_hq8, .{ vc.bo(eng.b_qkv, qkv_off), ml.q_norm, ml.k_norm, vc.bo(eng.b_q_rope, q_off), sly.b_tail_k, sly.b_tail_v, sly.b_tail_k, sly.b_tail_v, tail_prm, eng.b_rope_turns }, .{ 36, 1, 1 }, .{ 128, 1, 1 });
 
             if (!pkv.encodeSessionSdpaTiled(
                 pslot,
@@ -1801,7 +1801,6 @@ fn thinkerPrefillImpl(eng: *ThinkerImpl, opts: ThinkerPrefillOpts) c_int {
     const copy_count4: u32 = B * 512;
     const b_tiles: u32 = (B + 7) / 8;
     const eps: f32 = eng.rms_norm_eps;
-    const rope_theta: f32 = eng.rope_theta;
     const qkv_prm = [4]u32{ 2048, 5120, 0, B };
     const o_prm = [4]u32{ 4096, 2048, 1, B };
     const use_gemm64 = (B >= 16 and eng.prefill_gemm != null and rt_mod.dmlx_rt_prefill_gemm64_enabled() != 0);
@@ -1852,10 +1851,10 @@ fn thinkerPrefillImpl(eng: *ThinkerImpl, opts: ThinkerPrefillOpts) c_int {
                         pkv_tail_len,
                         @intCast(paged_kv_mod.PagedKvLayer.TAIL_ROT_ROW0 + pkv_tail_len),
                         @bitCast(opts.rope_pos_start),
-                        @bitCast(rope_theta),
+                        0,
                         @bitCast(eps),
                     };
-                    ce.runTg(eng.p_qk_norm_rope_tail_hq8, .{ eng.pf_qkv, ml.q_norm, ml.k_norm, eng.pf_q_rope, sly.b_tail_k, sly.b_tail_v, sly.b_tail_k, sly.b_tail_v, tail_prm }, .{ 36, B, 1 }, .{ 128, 1, 1 });
+                    ce.runTg(eng.p_qk_norm_rope_tail_hq8, .{ eng.pf_qkv, ml.q_norm, ml.k_norm, eng.pf_q_rope, sly.b_tail_k, sly.b_tail_v, sly.b_tail_k, sly.b_tail_v, tail_prm, eng.b_rope_turns }, .{ 36, B, 1 }, .{ 128, 1, 1 });
                     if (!pkv.encodeSessionSdpaTiled(
                         pslot,
                         &enc,
@@ -1892,10 +1891,10 @@ fn thinkerPrefillImpl(eng: *ThinkerImpl, opts: ThinkerPrefillOpts) c_int {
                         pkv_tail_len,
                         pkv_tail_len,
                         @bitCast(opts.rope_pos_start),
-                        @bitCast(rope_theta),
+                        0,
                         @bitCast(eps),
                     };
-                    ce.runTg(eng.p_qk_norm_rope_tail_hq8, .{ eng.pf_qkv, ml.q_norm, ml.k_norm, eng.pf_q_rope, eng.paged_scratch.b_k_stage, eng.paged_scratch.b_v_stage, eng.paged_scratch.b_tk_rot, eng.paged_scratch.b_tv_rot, tail_prm }, .{ 36, B, 1 }, .{ 128, 1, 1 });
+                    ce.runTg(eng.p_qk_norm_rope_tail_hq8, .{ eng.pf_qkv, ml.q_norm, ml.k_norm, eng.pf_q_rope, eng.paged_scratch.b_k_stage, eng.paged_scratch.b_v_stage, eng.paged_scratch.b_tk_rot, eng.paged_scratch.b_tv_rot, tail_prm, eng.b_rope_turns }, .{ 36, B, 1 }, .{ 128, 1, 1 });
                     pkv.encodeSessionSealAndSaveTailFromStage(pslot, enc.?, &ec, &eng.paged_psos, stage, i, pkv_old_sealed, pkv_n_seal, pkv_rem, pkv_total_rows, false);
                     if (opts.compute_last_logits == 0 and i + 1 == nl and opts.tap_layer != @as(i32, @intCast(i))) break;
                     if (!pkv.encodeSessionSdpaTiled(
@@ -1937,7 +1936,7 @@ fn thinkerPrefillImpl(eng: *ThinkerImpl, opts: ThinkerPrefillOpts) c_int {
                 if (use_mrope) {
                     ce.runTg(eng.p_qk_norm_rope_kvwrite_mrope, .{ eng.pf_qkv, ml.q_norm, ml.k_norm, eng.pf_q_rope, k_sl, v_sl, eng.pf_pos, eng.pf_mrope_cos, eng.pf_mrope_sin, kv_cap, eps }, .{ 36, B, 1 }, .{ 128, 1, 1 });
                 } else {
-                    ce.runTg(eng.p_qk_norm_rope_kvwrite_causal, .{ eng.pf_qkv, ml.q_norm, ml.k_norm, eng.pf_q_rope, k_sl, v_sl, eng.pf_pos, eng.pf_rope, kv_cap, rope_theta, eps }, .{ 36, B, 1 }, .{ 128, 1, 1 });
+                    ce.runTg(eng.p_qk_norm_rope_kvwrite_causal, .{ eng.pf_qkv, ml.q_norm, ml.k_norm, eng.pf_q_rope, k_sl, v_sl, eng.pf_pos, eng.pf_rope, kv_cap, eng.b_rope_turns, eps }, .{ 36, B, 1 }, .{ 128, 1, 1 });
                 }
 
                 if (opts.compute_last_logits == 0 and i + 1 == nl and opts.tap_layer != @as(i32, @intCast(i))) break;
@@ -2246,6 +2245,7 @@ const TalkerImpl = struct {
     b_sh_gate: ?*anyopaque = null,
     b_moe_mid: ?*anyopaque = null,
     b_sh_mid: ?*anyopaque = null,
+    b_rope_turns: ?*anyopaque = null,
     b_logits: ?*anyopaque = null,
 
     pf_cap: u32 = 0,
@@ -2419,6 +2419,8 @@ pub export fn qwen3_omni_talker_native_create(desc_opt: ?*const Qwen3OmniTalkerD
     eng.b_sh_gate = vc.allocPrivate(dev, @sizeOf(f32), &res);
     eng.b_moe_mid = vc.allocPrivate(dev, 6 * 384 * 2, &res);
     eng.b_sh_mid = vc.allocPrivate(dev, 768 * 2, &res);
+    eng.b_rope_turns = vc.allocShared(dev, 64 * @sizeOf(u64), &res);
+    if (eng.b_rope_turns) |rt_buf| vc.fillRopeTurnsQ64(vc.bufPtr(u64, rt_buf)[0..64], 128, eng.rope_theta);
     eng.b_logits = vc.allocShared(dev, @as(usize, @intCast(desc.vocab_size)) * 2, &res);
 
     eng.rset = res.createSet(dev, queue, "qwen3_omni_talker");
@@ -2469,7 +2471,6 @@ fn talkerForwardImpl(
     const u_start: u32 = @intCast(start_pos);
     const kv_len_1: u32 = @intCast(start_pos + 1);
     const eps: f32 = eng.rms_norm_eps;
-    const rope_theta: f32 = eng.rope_theta;
     const qkv_prm = [4]u32{ 1024, 2560, 0, B };
     const o_prm = [4]u32{ 2048, 1024, 1, B };
 
@@ -2487,7 +2488,7 @@ fn talkerForwardImpl(
         } else {
             ce.runTgB(eng.p_q4_gemv, .{ bnorm, &ml.qkv_proj, bqkv, @as(u32, 1024), @as(u32, 2560), @as(u32, 0) }, .{ 320, 1, 1 }, .{ 128, 1, 1 });
         }
-        ce.runTgB(if (is_batch) eng.p_qk_norm_rope_kvwrite_causal else eng.p_qk_norm_rope_kvwrite, .{ bqkv, ml.q_norm, ml.k_norm, bqr, k_sl, v_sl, u_start, kv_cap, rope_theta, eps }, .{ 18, B, 1 }, .{ 128, 1, 1 });
+        ce.runTgB(if (is_batch) eng.p_qk_norm_rope_kvwrite_causal else eng.p_qk_norm_rope_kvwrite, .{ bqkv, ml.q_norm, ml.k_norm, bqr, k_sl, v_sl, u_start, kv_cap, eng.b_rope_turns, eps }, .{ 18, B, 1 }, .{ 128, 1, 1 });
 
         if (!compute_last and i + 1 == nl) break;
 
@@ -2822,6 +2823,7 @@ const CodePredImpl = struct {
     b_q_rope: ?*anyopaque = null,
     b_attn_out: ?*anyopaque = null,
     b_mid: ?*anyopaque = null,
+    b_rope_turns: ?*anyopaque = null,
     b_logits: ?*anyopaque = null,
     b_out_codes: ?*anyopaque = null,
 
@@ -2933,6 +2935,8 @@ pub export fn qwen3_omni_codepred_native_create(desc_opt: ?*const Qwen3OmniCodeP
     eng.b_v = vc.allocPrivate(dev, 1024 * 2, &res);
     eng.b_q_rope = vc.allocPrivate(dev, 2048 * 2, &res);
     eng.b_attn_out = vc.allocPrivate(dev, 2048 * 2, &res);
+    eng.b_rope_turns = vc.allocShared(dev, 64 * @sizeOf(u64), &res);
+    if (eng.b_rope_turns) |rt_buf| vc.fillRopeTurnsQ64(vc.bufPtr(u64, rt_buf)[0..64], 128, eng.rope_theta);
     eng.b_mid = vc.allocPrivate(dev, 3072 * 2, &res);
     eng.b_logits = vc.allocPrivate(dev, 2048 * 2, &res);
     eng.b_out_codes = vc.allocShared(dev, 15 * @sizeOf(u32), &res);
@@ -2956,14 +2960,13 @@ fn encodeCodePredLayers(
 ) void {
     const ce = vc.CmdEncoder.init(enc, ec);
     const eps: f32 = eng.rms_norm_eps;
-    const rope_theta: f32 = eng.rope_theta;
     const kv_len: u32 = pos + 1;
 
     for (0..5) |i| {
         const ml = &eng.layers[i];
         ce.runTg(eng.p_rmsnorm, .{ cur_h, ml.input_ln, eng.b_normed, eps }, .{ 1, 1, 1 }, .{ 256, 1, 1 });
         ce.runTg(eng.p_q4_qkv_gemv, .{ eng.b_normed, ml.q_proj.w, ml.q_proj.scales, ml.q_proj.biases, ml.k_proj.w, ml.k_proj.scales, ml.k_proj.biases, ml.v_proj.w, ml.v_proj.scales, ml.v_proj.biases, eng.b_q, eng.b_k, eng.b_v }, .{ 512, 1, 1 }, .{ 128, 1, 1 });
-        ce.runTg(eng.p_qk_norm_rope_kvwrite, .{ eng.b_q, eng.b_k, eng.b_v, ml.q_norm, ml.k_norm, eng.b_q_rope, eng.kv_k[i], eng.kv_v[i], pos, rope_theta, eps }, .{ 24, 1, 1 }, .{ 128, 1, 1 });
+        ce.runTg(eng.p_qk_norm_rope_kvwrite, .{ eng.b_q, eng.b_k, eng.b_v, ml.q_norm, ml.k_norm, eng.b_q_rope, eng.kv_k[i], eng.kv_v[i], pos, eng.b_rope_turns, eps }, .{ 24, 1, 1 }, .{ 128, 1, 1 });
         ce.runTg(eng.p_gqa2_attn, .{ eng.b_q_rope, eng.kv_k[i], eng.kv_v[i], eng.b_attn_out, kv_len }, .{ 16, 1, 1 }, .{ 128, 1, 1 });
         ce.runTg(eng.p_q4_gemv, .{ eng.b_attn_out, ml.o_proj.w, ml.o_proj.scales, ml.o_proj.biases, cur_h, [3]u32{ 2048, 1024, 1 } }, .{ 128, 1, 1 }, .{ 128, 1, 1 });
         ce.runTg(eng.p_rmsnorm, .{ cur_h, ml.post_ln, eng.b_normed, eps }, .{ 1, 1, 1 }, .{ 256, 1, 1 });

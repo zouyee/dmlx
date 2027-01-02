@@ -1142,7 +1142,8 @@ inline void q4_sdpa_gate_store(
     #pragma unroll
     for (uint q = 0u; q < 8u; ++q) {
         const uint h = h0 + q;
-        bfloat a_val = bfloat(acc[q] / tg.tg_l[q]);
+        const float lq = tg.tg_l[q];
+        bfloat a_val = bfloat((lq > 0.0f) ? (acc[q] / lq) : 0.0f);
         bfloat gs = bfloat(1.0f / (1.0f + exp(-float(all_proj[s * all_proj_cols + h * 512u + 256u + d]))));
         out[(s * 16u + h) * 256u + d] = bfloat(float(a_val) * float(gs));
     }

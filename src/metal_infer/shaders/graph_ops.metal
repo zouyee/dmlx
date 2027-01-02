@@ -143,6 +143,7 @@ kernel void graph_qk_norm_rope_kv_write_bf16(
     device uchar* v_data             [[buffer(7)]],
     device bfloat2* v_meta           [[buffer(8)]],
     constant GraphRopeKvParams& p    [[buffer(9)]],
+    const device ulong* rope_turns   [[buffer(10)]],
     uint2 tgid                       [[threadgroup_position_in_grid]],
     uint tid                         [[thread_index_in_threadgroup]]
 ) {
@@ -179,11 +180,10 @@ kernel void graph_qk_norm_rope_kv_write_bf16(
 
     if (p.rope_dim >= 2u) {
         const uint half_r = p.rope_dim >> 1;
-        const float neg_log2_theta_over_r = -2.0f * log2(p.rope_theta) / float(p.rope_dim);
         for (uint i = tid; i < half_r; i += 256u) {
-            const float ang = float(pos) * fast::exp2(float(i) * neg_log2_theta_over_r);
+            const float ang = dmlx_rope_angle_q64(pos, rope_turns[i]);
             float c;
-            const float sn = sincos(ang, c);
+            const float sn = metal::precise::sincos(ang, c);
             const float x0 = tg_vec[i], x1 = tg_vec[i + half_r];
             tg_vec[i] = x0 * c - x1 * sn;
             tg_vec[i + half_r] = x0 * sn + x1 * c;

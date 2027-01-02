@@ -531,6 +531,7 @@ pub const Dsv4NativeRunner = struct {
         if (self.paged_kv) |pkv| {
             freed += pkv.reclaimEmptyChunks(paged_kv_mod.PagedKvStore.WARM_CHUNKS_ON_RESET);
         }
+        freed += self.moe.onPrefillToDecode();
         return freed;
     }
 

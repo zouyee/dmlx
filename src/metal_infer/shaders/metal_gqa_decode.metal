@@ -100,7 +100,7 @@ kernel void dmlx_gqa_decode_bf16_split_tpl(
 
     if (n_splits == 1u) {
         device bfloat4* o4 = (device bfloat4*)(attn_out + qh * HD);
-        const float inv_l = 1.0f / l;
+        const float inv_l = (l > 0.0f) ? (1.0f / l) : 0.0f;
         #pragma unroll
         for (uint v = 0u; v < V4; ++v) o4[lane + v * 32u] = bfloat4(acc[v] * inv_l);
     } else {
@@ -144,7 +144,7 @@ kernel void dmlx_gqa_decode_combine_tpl(
             for (uint v = 0u; v < V4; ++v) gacc[v] = fma(split_out[(base + s) * STRIDE4 + tid + v * 32u], float4(w), gacc[v]);
         }
     }
-    const float inv_l = 1.0f / gl;
+    const float inv_l = (gl > 0.0f) ? (1.0f / gl) : 0.0f;
     device bfloat4* o4 = (device bfloat4*)(attn_out + qh * HD);
     #pragma unroll
     for (uint v = 0u; v < V4; ++v) o4[tid + v * 32u] = bfloat4(gacc[v] * inv_l);
