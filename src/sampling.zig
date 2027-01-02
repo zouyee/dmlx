@@ -90,7 +90,7 @@ pub fn sampleFastF32(logits: []const f32, temperature: f32, top_k_raw: usize, to
         const key_v = top_vals[i];
         const key_id = top_ids[i];
         var j = i;
-        while (j > 0 and top_vals[j - 1] < key_v) : (j -= 1) {
+        while (j > 0 and (top_vals[j - 1] < key_v or (top_vals[j - 1] == key_v and top_ids[j - 1] > key_id))) : (j -= 1) {
             top_vals[j] = top_vals[j - 1];
             top_ids[j] = top_ids[j - 1];
         }
@@ -483,4 +483,37 @@ test "topKTopPSampleSlice avoids ULP min_raw drift and tiny-temp 0*inf NaN" {
     ulp_cfg.top_k = 1;
     ulp_cfg.top_p = 1.0;
     try std.testing.expectEqual(@as(u32, 10), try ulp_cfg.sampleSlice(&ulp_logits, allocator));
+}
+
+test "sampleFastF32 SIMD min-heap selects exact top-k set, ignores NaNs, and tie-breaks deterministically" {
+    var logits = [_]f32{-100.0} ** 512;
+    logits[17] = std.math.nan(f32);
+    logits[42] = 10.0;
+    logits[199] = 12.0;
+    logits[401] = 11.0;
+
+    var prng = std.Random.DefaultPrng.init(12345);
+    for (0..16) |_| {
+        try std.testing.expectEqual(@as(u32, 199), sampleFastF32(&logits, 0.8, 1, 1.0, prng.random()));
+    }
+    var seen_42 = false;
+    var seen_199 = false;
+    var seen_401 = false;
+    for (0..128) |_| {
+        const tok = sampleFastF32(&logits, 1.0, 3, 1.0, prng.random());
+        try std.testing.expect(tok == 42 or tok == 199 or tok == 401);
+        if (tok == 42) seen_42 = true;
+        if (tok == 199) seen_199 = true;
+        if (tok == 401) seen_401 = true;
+    }
+    try std.testing.expect(seen_42 and seen_199 and seen_401);
+
+    // Tied top logits with top_p -> 0 must deterministically choose the smallest token id.
+    var tied = [_]f32{-50.0} ** 64;
+    tied[50] = 5.0;
+    tied[12] = 5.0;
+    tied[33] = 5.0;
+    for (0..8) |_| {
+        try std.testing.expectEqual(@as(u32, 12), sampleFastF32(&tied, 1.0, 3, 1e-6, prng.random()));
+    }
 }

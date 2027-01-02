@@ -428,11 +428,11 @@ pub const MetalRuntime = struct {
         return dmlx_rt_queue(self.handle);
     }
 
-    pub fn allocBuf(self: *MetalRuntime, nbytes: usize, register_residency: bool) !Buf {
+    fn allocBufWithMode(self: *MetalRuntime, nbytes: usize, is_private: i32, register_residency: bool) !Buf {
         const rt = fromHandle(self.handle).?;
         const alloc_bytes = align16k(nbytes);
         if (alloc_bytes > mtl.dmlx_mtl_device_max_buffer_length(rt.dev)) return error.MetalBufferAllocFailed;
-        const buf = mtl.dmlx_mtl_alloc_buf(rt.dev, alloc_bytes, 0) orelse return error.MetalBufferAllocFailed;
+        const buf = mtl.dmlx_mtl_alloc_buf(rt.dev, alloc_bytes, is_private) orelse return error.MetalBufferAllocFailed;
         _ = rt.allocated_bytes.fetchAdd(alloc_bytes, .monotonic);
         var resident: i32 = 0;
         if (register_residency) {
@@ -442,12 +442,22 @@ pub const MetalRuntime = struct {
         }
         return .{ .raw = .{
             .mtl_buf = buf,
-            .host_ptr = mtl.dmlx_mtl_buf_contents(buf),
+            .host_ptr = if (is_private != 0) null else mtl.dmlx_mtl_buf_contents(buf),
             .nbytes = nbytes,
             .alloc_bytes = alloc_bytes,
             .gpu_addr = mtl.dmlx_mtl_buf_gpu_address(buf),
             .resident = resident,
         } };
+    }
+
+    pub fn allocBuf(self: *MetalRuntime, nbytes: usize, register_residency: bool) !Buf {
+        return self.allocBufWithMode(nbytes, 0, register_residency);
+    }
+
+    /// Allocate a GPU-private buffer (`MTLResourceStorageModePrivate`, `host_ptr == null`)
+    /// for pure-GPU scratch or blit-populated weights without CPU coherency overhead.
+    pub fn allocPrivateBuf(self: *MetalRuntime, nbytes: usize, register_residency: bool) !Buf {
+        return self.allocBufWithMode(nbytes, 1, register_residency);
     }
 
     pub fn wrapNoCopy(self: *MetalRuntime, aligned_ptr: *anyopaque, aligned_nbytes: usize, register_residency: bool) !Buf {
@@ -493,12 +503,94 @@ pub const MetalRuntime = struct {
     }
 
     pub fn ensureBuf(self: *MetalRuntime, buf: *Buf, nbytes: usize, register_residency: bool) !void {
-        if (!buf.isEmpty() and buf.raw.alloc_bytes >= nbytes) {
+        if (!buf.isEmpty() and buf.raw.host_ptr != null and buf.raw.alloc_bytes >= nbytes) {
             buf.raw.nbytes = nbytes;
             return;
         }
         self.freeBuf(buf);
         buf.* = try self.allocBuf(nbytes, register_residency);
+    }
+
+    pub fn ensurePrivateBuf(self: *MetalRuntime, buf: *Buf, nbytes: usize, register_residency: bool) !void {
+        if (!buf.isEmpty() and buf.raw.host_ptr == null and buf.raw.alloc_bytes >= nbytes) {
+            buf.raw.nbytes = nbytes;
+            return;
+        }
+        self.freeBuf(buf);
+        buf.* = try self.allocPrivateBuf(nbytes, register_residency);
+    }
+
+    /// Promote read-only Shared GPU buffers to GPU-private storage
+    /// (`MTLResourceStorageModePrivate`) in one batched blit command buffer and
+    /// optionally pin them in the runtime's `MTLResidencySet`.
+    /// On allocation or blit failure, unpromoted buffers remain intact in Shared memory.
+    pub fn promoteToPrivateBatch(self: *MetalRuntime, bufs: []const *Buf, register_residency: bool) void {
+        if (bufs.len == 0) return;
+        const rt = fromHandle(self.handle) orelse return;
+        const privs = std.heap.c_allocator.alloc(?*anyopaque, bufs.len) catch return;
+        defer std.heap.c_allocator.free(privs);
+        @memset(privs, null);
+        const old_mtls = std.heap.c_allocator.alloc(?*anyopaque, bufs.len) catch return;
+        defer std.heap.c_allocator.free(old_mtls);
+        @memset(old_mtls, null);
+
+        const cb = mtl.dmlx_mtl_cmdbuf_create(rt.queue, 0) orelse return;
+        defer mtl.dmlx_mtl_release(cb);
+        const blit = mtl.dmlx_mtl_blit_begin(cb) orelse return;
+
+        var encoded: usize = 0;
+        for (bufs, 0..) |b, i| {
+            const src_mtl = b.raw.mtl_buf orelse continue;
+            if (b.raw.nbytes == 0 or b.raw.host_ptr == null) continue;
+            const priv = mtl.dmlx_mtl_alloc_buf(rt.dev, b.raw.alloc_bytes, 1) orelse continue;
+            mtl.dmlx_mtl_blit_copy(blit, src_mtl, 0, priv, 0, b.raw.nbytes);
+            privs[i] = priv;
+            encoded += 1;
+        }
+        mtl.dmlx_mtl_blit_end(blit);
+        mtl.dmlx_mtl_release(blit);
+
+        if (encoded == 0) return;
+        if (mtl.dmlx_mtl_cmdbuf_commit_and_wait(cb, "rt_promote_private") != 0) {
+            for (privs) |p_opt| {
+                if (p_opt) |p| mtl.dmlx_mtl_release(p);
+            }
+            return;
+        }
+
+        // Commit residency-set removal before releasing old MTLBuffers so the set
+        // never references a freed allocation.
+        _ = std.c.pthread_mutex_lock(&rt.mu);
+        for (bufs, 0..) |b, i| {
+            const priv = privs[i] orelse continue;
+            const old_mtl = b.raw.mtl_buf.?;
+            if (b.raw.resident != 0) {
+                if (rt.residency_set) |rset| {
+                    mtl.dmlx_mtl_residency_remove(rset, old_mtl);
+                    rt.residency_dirty = true;
+                }
+            }
+            old_mtls[i] = old_mtl;
+            b.raw.mtl_buf = priv;
+            b.raw.host_ptr = null;
+            b.raw.gpu_addr = mtl.dmlx_mtl_buf_gpu_address(priv);
+            b.raw.resident = if (register_residency) rt.tryAddResidencyLocked(priv) else 0;
+        }
+        if (rt.residency_set) |rset| {
+            if (rt.residency_dirty) {
+                mtl.dmlx_mtl_residency_commit(rset);
+                rt.residency_dirty = false;
+            }
+            if (register_residency and !rt.residency_active) {
+                mtl.dmlx_mtl_residency_request(rset);
+                rt.residency_active = true;
+            }
+        }
+        _ = std.c.pthread_mutex_unlock(&rt.mu);
+
+        for (old_mtls) |old_opt| {
+            if (old_opt) |old| mtl.dmlx_mtl_release(old);
+        }
     }
 
     pub fn residencyCommit(self: *MetalRuntime) void {
@@ -620,4 +712,37 @@ test "MetalRuntime alloc, residency heartbeat, async clear, and accounting" {
     rt.residencyCommit();
     rt.freeBuf(&b3);
     try std.testing.expect(!fromHandle(rt.handle).?.residency_dirty);
+
+    // Batched Private promotion preserves allocated accounting, clears host_ptr,
+    // keeps residency_dirty clean, and copies bytes identically.
+    var b_priv = try rt.allocBuf(4096, true);
+    defer rt.freeBuf(&b_priv);
+    for (b_priv.asSlice(u32)[0..16], 0..) |*v, i| v.* = @intCast(0xA500 + i);
+    const bytes_before = rt.allocatedBytes();
+    var ptrs = [_]*Buf{&b_priv};
+    rt.promoteToPrivateBatch(&ptrs, true);
+    try std.testing.expectEqual(bytes_before, rt.allocatedBytes());
+    try std.testing.expect(b_priv.raw.mtl_buf != null);
+    try std.testing.expect(b_priv.raw.host_ptr == null);
+    try std.testing.expect(!fromHandle(rt.handle).?.residency_dirty);
+
+    var b_check = try rt.allocBuf(4096, false);
+    defer rt.freeBuf(&b_check);
+    const raw_q = rt.queue().?;
+    const cb = mtl.dmlx_mtl_cmdbuf_create(raw_q, 0).?;
+    defer mtl.dmlx_mtl_release(cb);
+    const bl = mtl.dmlx_mtl_blit_begin(cb).?;
+    mtl.dmlx_mtl_blit_copy(bl, b_priv.raw.mtl_buf, 0, b_check.raw.mtl_buf, 0, 64);
+    mtl.dmlx_mtl_blit_end(bl);
+    mtl.dmlx_mtl_release(bl);
+    try std.testing.expectEqual(@as(c_int, 0), mtl.dmlx_mtl_cmdbuf_commit_and_wait(cb, "test_priv_readback"));
+    for (b_check.asSlice(u32)[0..16], 0..) |v, i| try std.testing.expectEqual(@as(u32, @intCast(0xA500 + i)), v);
+
+    // ensurePrivateBuf / ensureBuf respect storage mode transitions cleanly.
+    var b_scratch = Buf{};
+    defer rt.freeBuf(&b_scratch);
+    try rt.ensurePrivateBuf(&b_scratch, 4096, false);
+    try std.testing.expect(b_scratch.raw.mtl_buf != null and b_scratch.raw.host_ptr == null);
+    try rt.ensureBuf(&b_scratch, 4096, false);
+    try std.testing.expect(b_scratch.raw.mtl_buf != null and b_scratch.raw.host_ptr != null);
 }
