@@ -88,6 +88,7 @@ pub const TargetSpec = struct {
     vocab_split: i32 = 0,
     vocab_trail: i32 = 0,
     subset_split: i32 = 0,
+    vocab_tiers: [4]i32 = .{ 0, 0, 0, 0 },
     softcap_after: i32 = 0,
     final_logit_softcap: f32 = 0.0,
     output_multiplier: f32 = 1.0,
@@ -129,6 +130,7 @@ pub const Qwen4NativeDFlash2 = struct {
     rings: [16]?Df2RingSlot = .{null} ** 16,
     subset_split: i32 = 0,
     vocab_trail: i32 = 0,
+    vocab_tiers: [4]i32 = .{ 0, 0, 0, 0 },
     min_draft_log_prob: f32 = -std.math.inf(f32),
     cost_model: draft_tree.VerifyCostModel = .{},
     online_cal: draft_tree.OnlineDraftCalibrator = .{},
@@ -208,8 +210,14 @@ pub const Qwen4NativeDFlash2 = struct {
 
     fn recordAnchorAndSelectSplit(self: *const Qwen4NativeDFlash2, r: *Df2RingSlot, anchor: u32) i32 {
         if (self.subset_split <= 0) return 0;
-        if (self.vocab_trail == spec_common.vocab_trail) {
-            const split = spec_common.selectVocabSplit(anchor, r.recent_anchors[0..r.recent_len]);
+        const profile: ?spec_common.VocabSplitProfile = if (self.vocab_tiers[0] > 0)
+            .{ .tiers = self.vocab_tiers, .trail = self.vocab_trail }
+        else if (self.vocab_trail == spec_common.vocab_trail)
+            spec_common.qwen_vocab_profile
+        else
+            null;
+        if (profile) |p| {
+            const split = spec_common.selectVocabSplitForProfile(p, anchor, r.recent_anchors[0..r.recent_len]);
             r.recent_anchors[r.recent_idx] = anchor;
             r.recent_idx = (r.recent_idx + 1) % r.recent_anchors.len;
             if (r.recent_len < r.recent_anchors.len) r.recent_len += 1;
@@ -217,6 +225,11 @@ pub const Qwen4NativeDFlash2 = struct {
         }
         self.noteSubsetOob(r, anchor);
         return if (r.use_subset) self.subset_split else 0;
+    }
+
+    fn mergeBatchVocabSplit(cur: i32, next: i32) i32 {
+        if (cur == 0 or next == 0) return 0;
+        return @max(cur, next);
     }
 
     pub fn initWithTargetSpec(
@@ -516,6 +529,7 @@ pub const Qwen4NativeDFlash2 = struct {
             },
             .subset_split = target.subset_split,
             .vocab_trail = target.vocab_trail,
+            .vocab_tiers = target.vocab_tiers,
             .fused_obs_draft = true,
         };
         return self;
@@ -1159,13 +1173,13 @@ pub const Qwen4NativeDFlash2 = struct {
         var block_ids: [16][16]u32 = undefined;
         var views: [16][5]df2_nv.DFlash2RingLayerView = undefined;
         var dslots: [16]df2_nv.DFlash2DraftSlot = undefined;
-        var all_subset = self.subset_split > 0;
+        var v_split: i32 = if (self.subset_split > 0) -1 else 0;
         for (0..B) |i| {
             const r = try self.ensureSlot(active_slots[i]);
             block_ids[i] = .{self.cfg.mask_token_id} ** 16;
             block_ids[i][0] = anchors[i];
-            self.noteSubsetOob(r, anchors[i]);
-            if (!r.use_subset) all_subset = false;
+            const slot_split = self.recordAnchorAndSelectSplit(r, anchors[i]);
+            v_split = if (v_split < 0) slot_split else mergeBatchVocabSplit(v_split, slot_split);
             views[i] = r.ringViews();
             feds[i] = r.ring_fed;
             dslots[i] = .{
@@ -1177,7 +1191,7 @@ pub const Qwen4NativeDFlash2 = struct {
                 .out = &fronts[i],
             };
         }
-        const v_split: i32 = if (all_subset) self.subset_split else 0;
+        if (v_split < 0) v_split = 0;
         const rc = df2_nv.dflash2_native_draft_front_batch(self.eng, &dslots, @intCast(B), v_split, @intCast(eff_max_nodes));
         if (rc != 0) return error.DFlash2DraftFailed;
     }
@@ -1203,7 +1217,7 @@ pub const Qwen4NativeDFlash2 = struct {
                 b_ids[0] = anchors[i];
                 const views = r.ringViews();
                 const ctx_len: i32 = @intCast(@min(r.ring_fed, @as(i64, RING_CAPACITY)));
-                const v_split: i32 = if (r.use_subset) self.subset_split else 0;
+                const v_split: i32 = self.recordAnchorAndSelectSplit(r, anchors[i]);
                 var nout: df2_nv.DSpineDraftFrontOut = undefined;
                 const rc = df2_nv.dflash2_native_dspine_draft_front(self.eng, &b_ids, @intCast(r.ring_fed), ctx_len, RING_CAPACITY, v_split, @intCast(p_eff), &views, &nout);
                 if (rc != 0) return error.DFlash2DraftFailed;
@@ -1277,16 +1291,17 @@ pub const Qwen4NativeDFlash2 = struct {
             var views: [2][5]df2_nv.DFlash2RingLayerView = undefined;
             var feds: [2]i64 = undefined;
             var nouts: [2]df2_nv.DSpineDraftFrontOut = undefined;
-            var all_subset = self.subset_split > 0;
+            var v_split: i32 = if (self.subset_split > 0) -1 else 0;
             for (0..2) |i| {
                 const r = try self.ensureSlot(slots[i]);
                 b_ids[i] = .{self.cfg.mask_token_id} ** 8;
                 b_ids[i][0] = anchors[i];
-                if (!r.use_subset) all_subset = false;
+                const slot_split = self.recordAnchorAndSelectSplit(r, anchors[i]);
+                v_split = if (v_split < 0) slot_split else mergeBatchVocabSplit(v_split, slot_split);
                 views[i] = r.ringViews();
                 feds[i] = r.ring_fed;
             }
-            const v_split: i32 = if (all_subset) self.subset_split else 0;
+            if (v_split < 0) v_split = 0;
             const greedy_pair = (temps[0] <= 0.0 and temps[1] <= 0.0);
             const p_eff: usize = if (greedy_pair) @min(max_per, 3) else max_per;
             const rc = df2_nv.dflash2_native_dspine_draft_front_pair(

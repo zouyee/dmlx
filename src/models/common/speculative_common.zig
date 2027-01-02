@@ -14,35 +14,64 @@ pub const vocab_split_mid: i32 = 98304;
 pub const vocab_split_slow: i32 = 148288;
 pub const vocab_trail: i32 = 248000;
 
-/// Picks the smallest native `lm_head` vocab subset covering `anchor` and all
-/// `recent` tokens: 49,152 -> 65,536 -> 98,304 -> 148,288 -> 0 (full vocab).
-pub fn selectVocabSplit(anchor: u32, recent: []const u32) i32 {
-    const fast: u32 = @intCast(vocab_split_fast);
-    const s64: u32 = @intCast(vocab_split_64k);
-    const mid: u32 = @intCast(vocab_split_mid);
-    const slow: u32 = @intCast(vocab_split_slow);
-    const trail: u32 = @intCast(vocab_trail);
+pub const VocabSplitProfile = struct {
+    tiers: [4]i32,
+    trail: i32,
 
-    var split: i32 = vocab_split_fast;
-    if (anchor >= slow and anchor < trail) return 0;
-    if (anchor >= mid and anchor < trail) {
-        split = vocab_split_slow;
-    } else if (anchor >= s64 and anchor < trail and split < vocab_split_mid) {
-        split = vocab_split_mid;
-    } else if (anchor >= fast and anchor < trail and split < vocab_split_64k) {
-        split = vocab_split_64k;
+    pub fn maxSplit(self: VocabSplitProfile) i32 {
+        return self.tiers[3];
+    }
+};
+
+pub const qwen_vocab_profile = VocabSplitProfile{
+    .tiers = .{ vocab_split_fast, vocab_split_64k, vocab_split_mid, vocab_split_slow },
+    .trail = vocab_trail,
+};
+
+// Gemma 4 262K BPE layout: [0..107] control/tool tokens, [256..236736) frequency-ordered
+// BPE merges (64K=95.2-95.7% code, 96K=96.4-97.3%, 144K=98.5-98.8%, 192K=99.4-99.7% code /
+// 99.3% prose), [236736..262144) single-char ASCII/CJK/special tokens.
+pub const gemma4_vocab_profile = VocabSplitProfile{
+    .tiers = .{ 65_536, 98_304, 147_456, 196_608 },
+    .trail = 236_736,
+};
+
+/// Picks the smallest native `lm_head` vocab subset in `profile.tiers` covering
+/// `anchor` and all `recent` tokens (ignoring trail tokens `>= profile.trail`),
+/// returning `0` (full vocab) if any token lies in `[tiers[3], trail)`.
+pub fn selectVocabSplitForProfile(profile: VocabSplitProfile, anchor: u32, recent: []const u32) i32 {
+    const t0: u32 = @intCast(profile.tiers[0]);
+    const t1: u32 = @intCast(profile.tiers[1]);
+    const t2: u32 = @intCast(profile.tiers[2]);
+    const t3: u32 = @intCast(profile.tiers[3]);
+    const trail: u32 = @intCast(profile.trail);
+
+    var split: i32 = profile.tiers[0];
+    if (anchor >= t3 and anchor < trail) return 0;
+    if (anchor >= t2 and anchor < trail) {
+        split = profile.tiers[3];
+    } else if (anchor >= t1 and anchor < trail and split < profile.tiers[2]) {
+        split = profile.tiers[2];
+    } else if (anchor >= t0 and anchor < trail and split < profile.tiers[1]) {
+        split = profile.tiers[1];
     }
     for (recent) |t| {
-        if (t >= slow and t < trail) return 0;
-        if (t >= mid and t < trail) {
-            split = vocab_split_slow;
-        } else if (t >= s64 and t < trail and split < vocab_split_mid) {
-            split = vocab_split_mid;
-        } else if (t >= fast and t < trail and split < vocab_split_64k) {
-            split = vocab_split_64k;
+        if (t >= t3 and t < trail) return 0;
+        if (t >= t2 and t < trail) {
+            split = profile.tiers[3];
+        } else if (t >= t1 and t < trail and split < profile.tiers[2]) {
+            split = profile.tiers[2];
+        } else if (t >= t0 and t < trail and split < profile.tiers[1]) {
+            split = profile.tiers[1];
         }
     }
     return split;
+}
+
+/// Picks the smallest native Qwen `lm_head` vocab subset covering `anchor` and all
+/// `recent` tokens: 49,152 -> 65,536 -> 98,304 -> 148,288 -> 0 (full vocab).
+pub fn selectVocabSplit(anchor: u32, recent: []const u32) i32 {
+    return selectVocabSplitForProfile(qwen_vocab_profile, anchor, recent);
 }
 
 /// Locate a speculative drafter directory by env override, then unified catalog
@@ -228,6 +257,14 @@ test "speculative_common.selectVocabSplit: tier escalation and trail bypass" {
     try std.testing.expectEqual(@as(i32, 0), selectVocabSplit(160000, &.{12}));
     // Special control tokens >= vocab_trail do not force full-vocab fallback.
     try std.testing.expectEqual(vocab_split_fast, selectVocabSplit(248046, &.{ 248044, 12 }));
+
+    // Gemma 4 4-tier profile (64K -> 96K -> 144K -> 192K -> full, trail=236736).
+    try std.testing.expectEqual(@as(i32, 65_536), selectVocabSplitForProfile(gemma4_vocab_profile, 105, &.{ 12, 30_000 }));
+    try std.testing.expectEqual(@as(i32, 98_304), selectVocabSplitForProfile(gemma4_vocab_profile, 70_000, &.{12}));
+    try std.testing.expectEqual(@as(i32, 147_456), selectVocabSplitForProfile(gemma4_vocab_profile, 100, &.{100_000}));
+    try std.testing.expectEqual(@as(i32, 196_608), selectVocabSplitForProfile(gemma4_vocab_profile, 160_000, &.{12}));
+    try std.testing.expectEqual(@as(i32, 0), selectVocabSplitForProfile(gemma4_vocab_profile, 210_000, &.{12}));
+    try std.testing.expectEqual(@as(i32, 65_536), selectVocabSplitForProfile(gemma4_vocab_profile, 236_743, &.{ 250_000, 12 }));
 }
 
 test "speculative_common.configureDrafterCommon: SAM fallback preserves explicit disable and falls back on missing/failing drafter" {

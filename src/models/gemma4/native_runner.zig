@@ -19,6 +19,7 @@ const q38_nv = @import("../../metal_infer/qwen38_verify.zig");
 const native_df2 = @import("../common/native_dflash2.zig");
 const config_mod = @import("config.zig");
 const native_spec = @import("../common/native_speculative.zig");
+const spec_common = @import("../common/speculative_common.zig");
 const nw = @import("../common/native_weights.zig");
 const prefix_table = @import("../common/prefix_slot_table.zig");
 const c_abi_runner = @import("../common/c_abi_runner.zig");
@@ -151,14 +152,16 @@ const Gemma4Traits = struct {
         drafter_dir: []const u8,
     ) !c_abi_runner.DFlash2InitResult {
         const draft_bits = nw.readDraftBitsEnv();
-        // Gemma 4 262K vocab layout: [0..131072) holds core words/code/control tokens and
-        // [236736..262144) retains single-char ASCII/CJK/special tokens (-40.3% lm_head traffic).
+        // Gemma 4 262K vocab layout: adaptive 4-tier prefix [0..64K/96K/144K/192K) plus
+        // trail [236736..262144) (single-char ASCII/CJK/special tokens).
         const use_vocab_split: bool = cfg.text.vocab_size == 262_144;
+        const vp = spec_common.gemma4_vocab_profile;
         const df2 = try native_df2.Qwen4NativeDFlash2.initWithTargetSpec(allocator, rt, drafter_dir, .{
             .vocab_size = @intCast(cfg.text.vocab_size),
-            .vocab_split = if (use_vocab_split) 131_072 else 0,
-            .vocab_trail = if (use_vocab_split) 236_736 else 0,
-            .subset_split = if (use_vocab_split) 131_072 else 0,
+            .vocab_split = if (use_vocab_split) vp.maxSplit() else 0,
+            .vocab_trail = if (use_vocab_split) vp.trail else 0,
+            .subset_split = if (use_vocab_split) vp.maxSplit() else 0,
+            .vocab_tiers = if (use_vocab_split) vp.tiers else .{ 0, 0, 0, 0 },
             .softcap_after = 0,
             .final_logit_softcap = 0.0,
             .output_multiplier = 1.0,
