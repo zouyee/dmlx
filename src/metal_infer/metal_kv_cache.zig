@@ -427,6 +427,22 @@ pub const CompactLayerSpec = struct {
     head_dim: i32,
 };
 
+pub const TreeFlashParams = extern struct {
+    n_heads: i32,
+    n_kv_heads: i32,
+    head_dim: i32,
+    kv_cap: i32,
+    start_pos: i32,
+    is_sliding: i32,
+    sliding_window: i32,
+    L: i32,
+    kv_fmt: i32,
+    attn_scale: f32,
+    n_splits: i32,
+    is_tree: i32,
+    out_is_f16: i32,
+};
+
 pub const KvPipelines = struct {
     pso_write_bf16: ?*anyopaque = null,
     pso_write_q4_gs32: ?*anyopaque = null,
@@ -434,6 +450,21 @@ pub const KvPipelines = struct {
     pso_flash_bf16: ?*anyopaque = null,
     pso_flash_q4_gs32: ?*anyopaque = null,
     pso_flash_q8_gs32: ?*anyopaque = null,
+    pso_flash_merge: ?*anyopaque = null,
+    pso_tree_flash_bf16: ?*anyopaque = null,
+    pso_tree_flash_q4: ?*anyopaque = null,
+    pso_tree_flash_q8: ?*anyopaque = null,
+    pso_tree_flash_bf16_hd128: ?*anyopaque = null,
+    pso_tree_flash_q8_hd128: ?*anyopaque = null,
+    pso_tree_flash_bf16_hd256: ?*anyopaque = null,
+    pso_tree_flash_q8_hd256: ?*anyopaque = null,
+    pso_tree_flash_bf16_hd512: ?*anyopaque = null,
+    pso_tree_flash_bf16_hd512_keqv: ?*anyopaque = null,
+    pso_tree_flash_q8_hd512: ?*anyopaque = null,
+    pso_tree_flash_q8_hd512_keqv: ?*anyopaque = null,
+    pso_tree_sdpa_mma_hd128: ?*anyopaque = null,
+    pso_tree_sdpa_mma_hd256: ?*anyopaque = null,
+    pso_tree_sdpa_mma_hd512: ?*anyopaque = null,
     pso_compact_dense: ?*anyopaque = null,
     pso_compact_dense_gpu: ?*anyopaque = null,
 
@@ -446,6 +477,21 @@ pub const KvPipelines = struct {
             .{ .field = "pso_flash_bf16", .kernel = "dmlx_kv_flash_split_bf16" },
             .{ .field = "pso_flash_q4_gs32", .kernel = "dmlx_kv_flash_split_q4_gs32" },
             .{ .field = "pso_flash_q8_gs32", .kernel = "dmlx_kv_flash_split_q8_gs32" },
+            .{ .field = "pso_flash_merge", .kernel = "dmlx_kv_flash_merge", .required = false },
+            .{ .field = "pso_tree_flash_bf16", .kernel = "dmlx_kv_tree_flash_split_bf16", .required = false },
+            .{ .field = "pso_tree_flash_q4", .kernel = "dmlx_kv_tree_flash_split_q4", .required = false },
+            .{ .field = "pso_tree_flash_q8", .kernel = "dmlx_kv_tree_flash_split_q8", .required = false },
+            .{ .field = "pso_tree_flash_bf16_hd128", .kernel = "dmlx_kv_tree_flash_split_bf16_hd128", .required = false },
+            .{ .field = "pso_tree_flash_q8_hd128", .kernel = "dmlx_kv_tree_flash_split_q8_hd128", .required = false },
+            .{ .field = "pso_tree_flash_bf16_hd256", .kernel = "dmlx_kv_tree_flash_split_bf16_hd256", .required = false },
+            .{ .field = "pso_tree_flash_q8_hd256", .kernel = "dmlx_kv_tree_flash_split_q8_hd256", .required = false },
+            .{ .field = "pso_tree_flash_bf16_hd512", .kernel = "dmlx_kv_tree_flash_split_bf16_hd512", .required = false },
+            .{ .field = "pso_tree_flash_bf16_hd512_keqv", .kernel = "dmlx_kv_tree_flash_split_bf16_hd512_keqv", .required = false },
+            .{ .field = "pso_tree_flash_q8_hd512", .kernel = "dmlx_kv_tree_flash_split_q8_hd512", .required = false },
+            .{ .field = "pso_tree_flash_q8_hd512_keqv", .kernel = "dmlx_kv_tree_flash_split_q8_hd512_keqv", .required = false },
+            .{ .field = "pso_tree_sdpa_mma_hd128", .kernel = "dmlx_kv_tree_sdpa_split_mma_hd128", .required = false },
+            .{ .field = "pso_tree_sdpa_mma_hd256", .kernel = "dmlx_kv_tree_sdpa_split_mma_hd256", .required = false },
+            .{ .field = "pso_tree_sdpa_mma_hd512", .kernel = "dmlx_kv_tree_sdpa_split_mma_hd512", .required = false },
             .{ .field = "pso_compact_dense", .kernel = "dmlx_kv_compact_dense" },
             .{ .field = "pso_compact_dense_gpu", .kernel = "dmlx_kv_compact_dense_gpu" },
         }, tag)) {
@@ -530,6 +576,195 @@ pub const KvPipelines = struct {
                 .{ 32, 1, 1 },
             ),
         }
+    }
+
+    pub fn canUseFastTreeFlash(self: *const KvPipelines, format: KvFormat, head_dim: i32, n_tokens: i32) bool {
+        if (n_tokens <= 0 or n_tokens > 16) return false;
+        return switch (format) {
+            .bf16 => switch (head_dim) {
+                128 => self.pso_tree_flash_bf16_hd128 != null,
+                256 => self.pso_tree_flash_bf16_hd256 != null,
+                512 => self.pso_tree_flash_bf16_hd512 != null,
+                else => false,
+            },
+            .q8_gs32 => switch (head_dim) {
+                128 => self.pso_tree_flash_q8_hd128 != null,
+                256 => self.pso_tree_flash_q8_hd256 != null,
+                512 => self.pso_tree_flash_q8_hd512 != null,
+                else => false,
+            },
+            else => false,
+        };
+    }
+
+    /// Encode shared tree/causal Split-K FlashDecoding for BF16/Q8_GS32/Q4_GS32 dense KV layers.
+    /// Automatically selects FP32 MMA (k_len >= 65 and L >= 2), specialized HD in {128, 256, 512},
+    /// or arbitrary-HD fallback. Returns `n_splits`; when `1`, output is written directly to `attn_out`.
+    pub fn encodeTreeFlashSplit(
+        self: *const KvPipelines,
+        enc: *anyopaque,
+        ec: *shim.EncoderCache,
+        layer: *const KvLayer,
+        q_f32: ?*anyopaque,
+        q_off: usize,
+        part_o: ?*anyopaque,
+        part_o_off: usize,
+        part_ml: ?*anyopaque,
+        part_ml_off: usize,
+        attn_out: ?*anyopaque,
+        attn_out_off: usize,
+        tree_masks: ?*anyopaque,
+        masks_off: usize,
+        depths: ?*anyopaque,
+        depths_off: usize,
+        dummy_buf: ?*anyopaque,
+        n_heads: i32,
+        n_kv_heads: i32,
+        head_dim: i32,
+        start_pos: i32,
+        sliding_window: i32,
+        n_tokens: i32,
+        attn_scale: f32,
+        is_tree: bool,
+        out_is_f16: i32,
+    ) i32 {
+        const use_fast = self.canUseFastTreeFlash(layer.format, head_dim, n_tokens);
+        const eff_sw: i32 = if (layer.is_sliding != 0) sliding_window else 0;
+        const k_beg: i32 = if (layer.is_sliding != 0) @max(0, start_pos - eff_sw + 1) else 0;
+        const k_len: i32 = (start_pos + n_tokens) - k_beg;
+        const n_splits: i32 = if (use_fast)
+            (if (k_len <= 64) @as(i32, 1) else if (k_len <= 256) @as(i32, 4) else if (k_len <= 1024) @as(i32, 8) else @as(i32, 16))
+        else
+            @intCast(FLASH_NSPLIT);
+
+        const tp = TreeFlashParams{
+            .n_heads = n_heads,
+            .n_kv_heads = n_kv_heads,
+            .head_dim = head_dim,
+            .kv_cap = layer.kv_cap,
+            .start_pos = start_pos,
+            .is_sliding = layer.is_sliding,
+            .sliding_window = eff_sw,
+            .L = n_tokens,
+            .kv_fmt = @intFromEnum(layer.format),
+            .attn_scale = attn_scale,
+            .n_splits = n_splits,
+            .is_tree = if (is_tree) 1 else 0,
+            .out_is_f16 = out_is_f16,
+        };
+
+        var pso: ?*anyopaque = null;
+        var grid: [3]u32 = .{ @intCast(n_heads), @intCast(n_tokens), @intCast(n_splits) };
+        var tg: [3]u32 = .{ 32, 1, 1 };
+        var bind_attn_out = false;
+
+        if (use_fast) {
+            const gqa: i32 = @divTrunc(n_heads, n_kv_heads);
+            const mma_pso: ?*anyopaque = if (k_len >= 65 and n_tokens >= 2 and n_splits >= 2) switch (head_dim) {
+                128 => self.pso_tree_sdpa_mma_hd128,
+                256 => self.pso_tree_sdpa_mma_hd256,
+                512 => self.pso_tree_sdpa_mma_hd512,
+                else => null,
+            } else null;
+            if (mma_pso != null) {
+                pso = mma_pso;
+                const q_blocks: u32 = @intCast(@divTrunc(n_tokens + 7, 8));
+                if (head_dim == 512) {
+                    const heads_per_tg: i32 = @min(gqa, 4);
+                    const head_groups: i32 = @divTrunc(gqa + 3, 4);
+                    grid = .{ @intCast(n_kv_heads * head_groups), q_blocks, @intCast(n_splits) };
+                    tg = .{ @intCast(heads_per_tg * 64), 1, 1 };
+                } else {
+                    const sg_per_tg: i32 = @min(gqa, 8);
+                    const sg_groups: i32 = @divTrunc(gqa + 7, 8);
+                    grid = .{ @intCast(n_kv_heads * sg_groups), q_blocks, @intCast(n_splits) };
+                    tg = .{ @intCast(sg_per_tg * 32), 1, 1 };
+                }
+            } else {
+                const same_kv = (layer.k_data == layer.v_data) and (layer.format == .bf16 or layer.k_meta == layer.v_meta);
+                pso = switch (layer.format) {
+                    .bf16 => switch (head_dim) {
+                        128 => self.pso_tree_flash_bf16_hd128,
+                        256 => self.pso_tree_flash_bf16_hd256,
+                        512 => if (same_kv)
+                            (self.pso_tree_flash_bf16_hd512_keqv orelse self.pso_tree_flash_bf16_hd512)
+                        else
+                            self.pso_tree_flash_bf16_hd512,
+                        else => null,
+                    },
+                    .q8_gs32 => switch (head_dim) {
+                        128 => self.pso_tree_flash_q8_hd128,
+                        256 => self.pso_tree_flash_q8_hd256,
+                        512 => if (same_kv)
+                            (self.pso_tree_flash_q8_hd512_keqv orelse self.pso_tree_flash_q8_hd512)
+                        else
+                            self.pso_tree_flash_q8_hd512,
+                        else => null,
+                    },
+                    else => null,
+                };
+                const total_q: i32 = gqa * n_tokens;
+                const q_per_tg: i32 = if (head_dim == 512) 8 else 16;
+                const q_groups: u32 = @intCast(@divTrunc(total_q + q_per_tg - 1, q_per_tg));
+                // Tighten TG size on 0-B TG direct paths when a single q_group uses fewer than 8 SGs.
+                const is_direct = (head_dim == 128 or head_dim == 256) or (head_dim == 512 and layer.format == .bf16 and same_kv);
+                const q_per_sg: i32 = if (head_dim == 512) 1 else 2;
+                const tg_x: u32 = if (is_direct and q_groups == 1)
+                    @intCast(@max(@as(i32, 1), @min(@as(i32, 8), @divTrunc(total_q + q_per_sg - 1, q_per_sg))) * 32)
+                else
+                    256;
+                grid = .{ @intCast(n_kv_heads), q_groups, @intCast(n_splits) };
+                tg = .{ tg_x, 1, 1 };
+                bind_attn_out = true;
+            }
+        } else {
+            pso = switch (layer.format) {
+                .q4_gs32 => self.pso_tree_flash_q4,
+                .q8_gs32 => self.pso_tree_flash_q8,
+                .bf16, .hadamard_q8, .turbo_q4 => self.pso_tree_flash_bf16,
+            };
+        }
+
+        var d = shim.Dispatch{ .pso = pso, .grid = grid, .tg = tg };
+        d.setBuf(0, q_f32, q_off);
+        d.setBuf(1, layer.k_data, 0);
+        d.setBuf(2, layer.k_meta orelse dummy_buf, 0);
+        d.setBuf(3, layer.v_data, 0);
+        d.setBuf(4, layer.v_meta orelse dummy_buf, 0);
+        d.setBuf(5, part_o, part_o_off);
+        d.setBuf(6, part_ml, part_ml_off);
+        d.setBuf(7, if (is_tree) tree_masks else dummy_buf, if (is_tree) masks_off else 0);
+        d.setBuf(8, if (is_tree) depths else dummy_buf, if (is_tree) depths_off else 0);
+        d.setBytes(9, &tp);
+        if (bind_attn_out) d.setBuf(10, attn_out orelse dummy_buf, attn_out_off);
+        shim.dispatch(enc, &d);
+        ec.reset();
+        return n_splits;
+    }
+
+    pub fn encodeFlashMerge(
+        self: *const KvPipelines,
+        enc: *anyopaque,
+        ec: *shim.EncoderCache,
+        part_o: ?*anyopaque,
+        part_o_off: usize,
+        part_ml: ?*anyopaque,
+        part_ml_off: usize,
+        attn_out: ?*anyopaque,
+        attn_out_off: usize,
+        n_heads: i32,
+        head_dim: i32,
+        out_is_f16: i32,
+        n_splits: i32,
+        n_tokens: i32,
+    ) void {
+        if (n_heads <= 0 or head_dim <= 0 or n_tokens <= 0 or n_splits <= 0) return;
+        vc.CmdEncoder.init(enc, ec).runTg(
+            self.pso_flash_merge,
+            .{ vc.bo(part_o, part_o_off), vc.bo(part_ml, part_ml_off), vc.bo(attn_out, attn_out_off), n_heads, head_dim, out_is_f16, n_splits },
+            .{ @intCast(n_heads), @intCast(n_tokens), 1 },
+            .{ @intCast(head_dim), 1, 1 },
+        );
     }
 
     /// Batched hazard-free TG-staged tree KV compaction across dense BF16/Q4_GS32/Q8_GS32
@@ -2140,4 +2375,216 @@ test "serializeSlidingLayersSq8 parallel ring-wrapped roundtrip and DKVS compati
     defer std.testing.allocator.free(legacy_blob);
     const legacy_len = restoreSlidingLayersAuto(&dst_ptrs, n_kv_heads, head_dim, legacy_blob) orelse return error.RestoreFailed;
     try std.testing.expectEqual(valid_len, legacy_len);
+}
+
+test "dmlx_kv_tree_flash_split BF16/Q8 across HD=128/256/512, K==V, sliding ring wrap, and branched tree matches CPU FP32" {
+    const dev = mtl.dmlx_mtl_create_default_device() orelse return error.SkipZigTest;
+    defer mtl.dmlx_mtl_release(dev);
+    const queue = mtl.dmlx_mtl_create_queue(dev) orelse return error.MetalQueueFailed;
+    defer mtl.dmlx_mtl_release(queue);
+
+    const lib = compileLibrary(dev, "", true, 3, 2, "kv_tree_flash_test") orelse return error.ShaderCompileFailed;
+    defer mtl.dmlx_mtl_release(lib);
+    var psos = try KvPipelines.init(dev, lib, "kv_tree_flash_test");
+    defer psos.deinit();
+
+    const dummy = shim.allocBuf(dev, 64, false) orelse return error.OutOfMemory;
+    defer mtl.dmlx_mtl_release(dummy);
+
+    const Case = struct {
+        hd: i32,
+        nh: i32,
+        nkv: i32,
+        fmt: KvFormat,
+        k_eq_v: bool,
+        is_sliding: i32,
+        sliding_window: i32,
+        kv_cap: i32,
+        start_pos: i32,
+        L: i32,
+        is_tree: bool,
+        out_is_f16: i32,
+        tol: f32,
+    };
+
+    const cases = [_]Case{
+        // HD=128, BF16, n_splits=1 direct epilogue, branched tree
+        .{ .hd = 128, .nh = 8, .nkv = 2, .fmt = .bf16, .k_eq_v = false, .is_sliding = 0, .sliding_window = 0, .kv_cap = 64, .start_pos = 40, .L = 5, .is_tree = true, .out_is_f16 = 0, .tol = 2e-2 },
+        // HD=128, Q8_GS32, sliding ring wraparound, MMA split (k_len > 64, L >= 2)
+        .{ .hd = 128, .nh = 8, .nkv = 2, .fmt = .q8_gs32, .k_eq_v = false, .is_sliding = 1, .sliding_window = 72, .kv_cap = 80, .start_pos = 105, .L = 5, .is_tree = true, .out_is_f16 = 1, .tol = 5e-2 },
+        // HD=256, BF16, sliding ring wrap, L=1 decode (Direct-L1 split + merge)
+        .{ .hd = 256, .nh = 4, .nkv = 2, .fmt = .bf16, .k_eq_v = false, .is_sliding = 1, .sliding_window = 72, .kv_cap = 80, .start_pos = 96, .L = 1, .is_tree = false, .out_is_f16 = 1, .tol = 2e-2 },
+        // HD=256, Q8_GS32, linear, MMA split branched tree
+        .{ .hd = 256, .nh = 4, .nkv = 2, .fmt = .q8_gs32, .k_eq_v = false, .is_sliding = 0, .sliding_window = 0, .kv_cap = 128, .start_pos = 90, .L = 6, .is_tree = true, .out_is_f16 = 0, .tol = 5e-2 },
+        // HD=512, BF16, K==V, n_splits=1 direct/staged epilogue, branched tree
+        .{ .hd = 512, .nh = 8, .nkv = 2, .fmt = .bf16, .k_eq_v = true, .is_sliding = 0, .sliding_window = 0, .kv_cap = 64, .start_pos = 16, .L = 4, .is_tree = true, .out_is_f16 = 1, .tol = 2e-2 },
+        // HD=512, Q8_GS32, K==V, MMA split (k_len > 64, L >= 2)
+        .{ .hd = 512, .nh = 8, .nkv = 2, .fmt = .q8_gs32, .k_eq_v = true, .is_sliding = 0, .sliding_window = 0, .kv_cap = 128, .start_pos = 96, .L = 6, .is_tree = true, .out_is_f16 = 0, .tol = 5e-2 },
+    };
+
+    // Branched tree: node 0 root (depth 0), 1->0 (d1), 2->0 (d1), 3->1 (d2), 4->2 (d2), 5->3 (d3).
+    const tree_masks_arr = [_]u32{ 0b000001, 0b000011, 0b000101, 0b001011, 0b010101, 0b101011 };
+    const tree_depths_arr = [_]i32{ 0, 1, 1, 2, 2, 3 };
+
+    const masks_buf = shim.allocBuf(dev, @sizeOf(@TypeOf(tree_masks_arr)), false) orelse return error.OutOfMemory;
+    defer mtl.dmlx_mtl_release(masks_buf);
+    @memcpy(vc.bufPtr(u32, masks_buf)[0..tree_masks_arr.len], &tree_masks_arr);
+
+    const depths_buf = shim.allocBuf(dev, @sizeOf(@TypeOf(tree_depths_arr)), false) orelse return error.OutOfMemory;
+    defer mtl.dmlx_mtl_release(depths_buf);
+    @memcpy(vc.bufPtr(i32, depths_buf)[0..tree_depths_arr.len], &tree_depths_arr);
+
+    for (cases) |c| {
+        const total_kv: usize = @intCast(c.start_pos + c.L);
+        const nh_u: usize = @intCast(c.nh);
+        const nkv_u: usize = @intCast(c.nkv);
+        const hd_u: usize = @intCast(c.hd);
+        const l_u: usize = @intCast(c.L);
+        const gqa: usize = nh_u / nkv_u;
+        const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(c.hd)));
+
+        var layer = try KvLayer.alloc(dev, c.fmt, c.nkv, c.kv_cap, c.hd, c.is_sliding, null, null);
+        defer layer.deinit();
+        layer.sliding_window = c.sliding_window;
+
+        const saved_v_data = layer.v_data;
+        const saved_v_meta = layer.v_meta;
+        if (c.k_eq_v) {
+            layer.v_data = layer.k_data;
+            layer.v_meta = layer.k_meta;
+        }
+        defer {
+            layer.v_data = saved_v_data;
+            layer.v_meta = saved_v_meta;
+        }
+
+        const q_buf = shim.allocBuf(dev, l_u * nh_u * hd_u * @sizeOf(f32), false) orelse return error.OutOfMemory;
+        defer mtl.dmlx_mtl_release(q_buf);
+        const k_buf = shim.allocBuf(dev, total_kv * nkv_u * hd_u * @sizeOf(f32), false) orelse return error.OutOfMemory;
+        defer mtl.dmlx_mtl_release(k_buf);
+        const v_buf = shim.allocBuf(dev, total_kv * nkv_u * hd_u * @sizeOf(f32), false) orelse return error.OutOfMemory;
+        defer mtl.dmlx_mtl_release(v_buf);
+        const part_o = shim.allocBuf(dev, l_u * nh_u * 16 * hd_u * @sizeOf(f32), false) orelse return error.OutOfMemory;
+        defer mtl.dmlx_mtl_release(part_o);
+        const part_ml = shim.allocBuf(dev, l_u * nh_u * 16 * 2 * @sizeOf(f32), false) orelse return error.OutOfMemory;
+        defer mtl.dmlx_mtl_release(part_ml);
+        const attn_out = shim.allocBuf(dev, l_u * nh_u * hd_u * @sizeOf(u16), false) orelse return error.OutOfMemory;
+        defer mtl.dmlx_mtl_release(attn_out);
+
+        const qp = vc.bufPtr(f32, q_buf);
+        const kp = vc.bufPtr(f32, k_buf);
+        const vp = vc.bufPtr(f32, v_buf);
+        for (0..l_u * nh_u * hd_u) |i| {
+            qp[i] = @as(f32, @floatFromInt(@as(i32, @intCast((i * 7 + 3) % 23)) - 11)) * 0.09;
+        }
+        for (0..total_kv * nkv_u * hd_u) |i| {
+            const kv = @as(f32, @floatFromInt(@as(i32, @intCast((i * 5 + 1) % 19)) - 9)) * 0.08;
+            kp[i] = kv;
+            vp[i] = if (c.k_eq_v) kv else @as(f32, @floatFromInt(@as(i32, @intCast((i * 11 + 2) % 17)) - 8)) * 0.07;
+        }
+
+        {
+            const cb = mtl.dmlx_mtl_cmdbuf_create(queue, 1) orelse return error.CmdBufFailed;
+            defer mtl.dmlx_mtl_release(cb);
+            const enc = mtl.dmlx_mtl_enc_compute(cb, 0) orelse return error.EncFailed;
+            defer mtl.dmlx_mtl_release(enc);
+            var ec = shim.EncoderCache{};
+            // Write in chunks strictly smaller than kv_cap with barriers so ring wraparound
+            // has no concurrent same-slot write race (mirrors sequential prefill + decode).
+            const write_step: usize = @max(@as(usize, 1), @as(usize, @intCast(c.kv_cap)) / 2);
+            var w_off: usize = 0;
+            while (w_off < total_kv) {
+                const w_n = @min(write_step, total_kv - w_off);
+                const byte_off = w_off * nkv_u * hd_u * @sizeOf(f32);
+                psos.encodeWriteOff(enc, &ec, &layer, k_buf, byte_off, v_buf, byte_off, c.nkv, c.hd, @intCast(w_off), @intCast(w_n));
+                mtl.dmlx_mtl_enc_barrier(enc);
+                w_off += w_n;
+            }
+            const n_splits = psos.encodeTreeFlashSplit(
+                enc,
+                &ec,
+                &layer,
+                q_buf,
+                0,
+                part_o,
+                0,
+                part_ml,
+                0,
+                attn_out,
+                0,
+                masks_buf,
+                0,
+                depths_buf,
+                0,
+                dummy,
+                c.nh,
+                c.nkv,
+                c.hd,
+                c.start_pos,
+                c.sliding_window,
+                c.L,
+                scale,
+                c.is_tree,
+                c.out_is_f16,
+            );
+            if (n_splits > 1) {
+                mtl.dmlx_mtl_enc_barrier(enc);
+                psos.encodeFlashMerge(enc, &ec, part_o, 0, part_ml, 0, attn_out, 0, c.nh, c.hd, c.out_is_f16, n_splits, c.L);
+            }
+            mtl.dmlx_mtl_enc_end(enc);
+            try std.testing.expectEqual(@as(c_int, 0), mtl.dmlx_mtl_cmdbuf_commit_and_wait(cb, "kv_tree_flash_test"));
+        }
+
+        const out_u16 = vc.bufConstPtr(u16, attn_out);
+        const scores = try std.testing.allocator.alloc(f32, total_kv);
+        defer std.testing.allocator.free(scores);
+
+        for (0..l_u) |ti| {
+            const q_pos: i32 = c.start_pos + if (c.is_tree) tree_depths_arr[ti] else @as(i32, @intCast(ti));
+            const k_beg: usize = @intCast(if (c.is_sliding != 0) @max(0, q_pos - c.sliding_window + 1) else 0);
+            const mask: u32 = if (c.is_tree) tree_masks_arr[ti] else 0;
+            for (0..nh_u) |hi| {
+                const kvh = hi / gqa;
+                const q_off = (ti * nh_u + hi) * hd_u;
+                var m_max: f32 = -std.math.inf(f32);
+                for (0..total_kv) |kp_i| {
+                    const kp_s: i32 = @intCast(kp_i);
+                    const vis = (kp_i >= k_beg) and
+                        (kp_s < c.start_pos or (if (c.is_tree) (((mask >> @intCast(kp_s - c.start_pos)) & 1) != 0) else (kp_s <= q_pos)));
+                    if (!vis) {
+                        scores[kp_i] = -std.math.inf(f32);
+                        continue;
+                    }
+                    var dot_v: f32 = 0.0;
+                    const k_off = (kp_i * nkv_u + kvh) * hd_u;
+                    for (0..hd_u) |d| dot_v += qp[q_off + d] * kp[k_off + d];
+                    const sc = dot_v * scale;
+                    scores[kp_i] = sc;
+                    if (sc > m_max) m_max = sc;
+                }
+                var sum_e: f32 = 0.0;
+                for (0..total_kv) |kp_i| {
+                    if (scores[kp_i] > -1e30) {
+                        scores[kp_i] = @exp(scores[kp_i] - m_max);
+                        sum_e += scores[kp_i];
+                    } else {
+                        scores[kp_i] = 0.0;
+                    }
+                }
+                for (0..hd_u) |d| {
+                    var ref: f32 = 0.0;
+                    for (0..total_kv) |kp_i| {
+                        if (scores[kp_i] == 0.0) continue;
+                        const v_off = (kp_i * nkv_u + kvh) * hd_u;
+                        ref += (scores[kp_i] / sum_e) * vp[v_off + d];
+                    }
+                    const got: f32 = if (c.out_is_f16 != 0)
+                        @floatCast(@as(f16, @bitCast(out_u16[q_off + d])))
+                    else
+                        vc.bf16ToF32(out_u16[q_off + d]);
+                    try std.testing.expectApproxEqAbs(ref, got, c.tol);
+                }
+            }
+        }
+    }
 }

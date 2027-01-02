@@ -64,6 +64,114 @@ static inline void mm_mma_tg_k16(
     }
 }
 
+// Direct register-to-device epilogue (avoids 4.2 KiB tg.Cs staging and final barrier).
+static inline void mm_reg_epilogue(
+    thread simdgroup_float8x8 acc[2][2],
+    device const uchar* Braw,
+    device float* Y,
+    constant GemmParams& p,
+    int32_t bm, int32_t bn,
+    uint sg_r, uint sg_c, uint lane
+) {
+    const uint qid = lane >> 2u;
+    const uint fm = (qid & 4u) | ((lane >> 1u) & 3u);
+    const uint fn = ((qid & 2u) << 1u) | ((lane & 1u) << 1u);
+    device const bfloat* Bbf = (device const bfloat*)Braw;
+    device const float*  Bf  = (device const float*)Braw;
+    #pragma unroll
+    for (uint i = 0u; i < 2u; ++i) {
+        const int32_t gm = bm + int32_t(sg_r + i * 8u + fm);
+        if (gm >= p.M) continue;
+        #pragma unroll
+        for (uint j = 0u; j < 2u; ++j) {
+            const int32_t gn0 = bn + int32_t(sg_c + j * 8u + fn);
+            #pragma unroll
+            for (uint e = 0u; e < 2u; ++e) {
+                const int32_t gn = gn0 + int32_t(e);
+                if (gn < p.N) {
+                    float v = acc[i][j].thread_elements()[e];
+                    if (p.has_bias) v += p.w_is_bf16 ? float(Bbf[gn]) : Bf[gn];
+                    const size_t yidx = (size_t)gm * (size_t)p.N + (size_t)gn;
+                    if (p.add_res) v += Y[yidx];
+                    Y[yidx] = v;
+                }
+            }
+        }
+    }
+}
+
+static inline void mm_mma_direct_k16(
+    thread simdgroup_float8x8 acc[2][2],
+    device const float* X,
+    device const float* Wf,
+    device const bfloat* Wbf,
+    int32_t bm, int32_t bn, int32_t K, int32_t k_main,
+    int32_t w_is_bf16, uint sg_r, uint sg_c
+) {
+    if (!w_is_bf16) {
+        for (int32_t k0 = 0; k0 < k_main; k0 += 16) {
+            #pragma unroll
+            for (uint kk = 0; kk < 16; kk += 8) {
+                simdgroup_float8x8 a0, a1, b0, b1;
+                simdgroup_load(a0, X + (size_t)(bm + sg_r + 0) * K + k0 + kk, (ulong)K);
+                simdgroup_load(a1, X + (size_t)(bm + sg_r + 8) * K + k0 + kk, (ulong)K);
+                simdgroup_load(b0, Wf + (size_t)(bn + sg_c + 0) * K + k0 + kk, (ulong)K, ulong2(0), true);
+                simdgroup_load(b1, Wf + (size_t)(bn + sg_c + 8) * K + k0 + kk, (ulong)K, ulong2(0), true);
+                mm_mma_step(acc, a0, a1, b0, b1);
+            }
+        }
+    }
+#if defined(__METAL_VERSION__) && (__METAL_VERSION__ >= 310)
+    else {
+        for (int32_t k0 = 0; k0 < k_main; k0 += 16) {
+            #pragma unroll
+            for (uint kk = 0; kk < 16; kk += 8) {
+                simdgroup_float8x8 a0, a1, b0, b1;
+                simdgroup_matrix<bfloat, 8, 8> kb0, kb1;
+                simdgroup_load(a0, X + (size_t)(bm + sg_r + 0) * K + k0 + kk, (ulong)K);
+                simdgroup_load(a1, X + (size_t)(bm + sg_r + 8) * K + k0 + kk, (ulong)K);
+                simdgroup_load(kb0, Wbf + (size_t)(bn + sg_c + 0) * K + k0 + kk, (ulong)K, ulong2(0), true);
+                simdgroup_load(kb1, Wbf + (size_t)(bn + sg_c + 8) * K + k0 + kk, (ulong)K, ulong2(0), true);
+                b0.thread_elements()[0] = float(kb0.thread_elements()[0]);
+                b0.thread_elements()[1] = float(kb0.thread_elements()[1]);
+                b1.thread_elements()[0] = float(kb1.thread_elements()[0]);
+                b1.thread_elements()[1] = float(kb1.thread_elements()[1]);
+                mm_mma_step(acc, a0, a1, b0, b1);
+            }
+        }
+    }
+#endif
+}
+
+#if defined(__METAL_VERSION__) && (__METAL_VERSION__ >= 310)
+// 0 B static threadgroup memory, 0 barriers fast path for aligned (M%32==0, N%32==0, K%16==0).
+// Keeps full on-chip SRAM available for L1/registers under M3+ Dynamic Caching.
+kernel void mm_gemm_interior(
+    device const float*   X    [[buffer(0)]],
+    device const uchar*   Wraw [[buffer(1)]],
+    device const uchar*   Braw [[buffer(2)]],
+    device float*         Y    [[buffer(3)]],
+    constant GemmParams&  p    [[buffer(4)]],
+    uint2 tgid                 [[threadgroup_position_in_grid]],
+    uint  sgid                 [[simdgroup_index_in_threadgroup]],
+    uint  lane                 [[thread_index_in_simdgroup]]
+) {
+    const int32_t bm = int32_t(tgid.y) * 32;
+    const int32_t bn = int32_t(tgid.x) * 32;
+    const uint sg_r = (sgid >> 1) * 16;
+    const uint sg_c = (sgid & 1) * 16;
+
+    simdgroup_float8x8 acc[2][2];
+    for (uint i = 0; i < 2; ++i)
+        for (uint j = 0; j < 2; ++j)
+            acc[i][j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+
+    mm_mma_direct_k16(acc, X, (device const float*)Wraw, (device const bfloat*)Wraw,
+        bm, bn, p.K, p.K, p.w_is_bf16, sg_r, sg_c);
+    mm_reg_epilogue(acc, Braw, Y, p, bm, bn, sg_r, sg_c, lane);
+}
+#endif
+
 kernel void mm_gemm_tiled(
     device const float*   X    [[buffer(0)]],
     device const uchar*   Wraw [[buffer(1)]],
@@ -78,13 +186,8 @@ kernel void mm_gemm_tiled(
     const int32_t bm = int32_t(tgid.y) * 32;
     const int32_t bn = int32_t(tgid.x) * 32;
 
-    // Alias K-loop staging and epilogue tile into 4.2 KiB (halves TG footprint
-    // vs separate As/Bs/Cs so M3+ Dynamic Caching retains larger L1/register pool).
-    threadgroup union {
-        struct { float As[32][17]; float Bs[16][33]; } ab;
-        float Bs32[32][33];
-        float Cs[32][33];
-    } tg;
+    threadgroup float As[32][17];
+    threadgroup float Bs[16][33];
 
     const uint sg_r = (sgid >> 1) * 16;
     const uint sg_c = (sgid & 1) * 16;
@@ -99,41 +202,14 @@ kernel void mm_gemm_tiled(
     const bool interior = (bm + 32 <= p.M) && (bn + 32 <= p.N);
     int32_t k0 = 0;
 
-    if (interior && !p.w_is_bf16) {
-        // Interior FP32 tile: load X and W^T directly from device L1 (0 K-loop barriers).
+    if (interior
+#if !(defined(__METAL_VERSION__) && (__METAL_VERSION__ >= 310))
+        && !p.w_is_bf16
+#endif
+    ) {
         const int32_t k_main = p.K & ~15;
-        for (; k0 < k_main; k0 += 16) {
-            #pragma unroll
-            for (uint kk = 0; kk < 16; kk += 8) {
-                simdgroup_float8x8 a0, a1, b0, b1;
-                simdgroup_load(a0, X + (size_t)(bm + sg_r + 0) * p.K + k0 + kk, (ulong)p.K);
-                simdgroup_load(a1, X + (size_t)(bm + sg_r + 8) * p.K + k0 + kk, (ulong)p.K);
-                simdgroup_load(b0, Wf + (size_t)(bn + sg_c + 0) * p.K + k0 + kk, (ulong)p.K, ulong2(0), true);
-                simdgroup_load(b1, Wf + (size_t)(bn + sg_c + 8) * p.K + k0 + kk, (ulong)p.K, ulong2(0), true);
-                mm_mma_step(acc, a0, a1, b0, b1);
-            }
-        }
-    } else if (interior) {
-        // Interior BF16 tile: load X directly from device L1; widen W into K=32 Bs32.
-        const int32_t k_main = p.K & ~31;
-        const uint n_loc = tid >> 2;
-        const uint k_base = (tid & 3u) << 3;
-        for (; k0 < k_main; k0 += 32) {
-            device const bfloat* wptr = Wbf + (size_t)(bn + int32_t(n_loc)) * p.K + (k0 + int32_t(k_base));
-            #pragma unroll
-            for (uint j = 0; j < 8; ++j) tg.Bs32[k_base + j][n_loc] = float(wptr[j]);
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            #pragma unroll
-            for (uint kk = 0; kk < 32; kk += 8) {
-                simdgroup_float8x8 a0, a1, b0, b1;
-                simdgroup_load(a0, X + (size_t)(bm + sg_r + 0) * p.K + k0 + kk, (ulong)p.K);
-                simdgroup_load(a1, X + (size_t)(bm + sg_r + 8) * p.K + k0 + kk, (ulong)p.K);
-                simdgroup_load(b0, &tg.Bs32[kk][sg_c + 0], 33);
-                simdgroup_load(b1, &tg.Bs32[kk][sg_c + 8], 33);
-                mm_mma_step(acc, a0, a1, b0, b1);
-            }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-        }
+        mm_mma_direct_k16(acc, X, Wf, Wbf, bm, bn, p.K, k_main, p.w_is_bf16, sg_r, sg_c);
+        k0 = k_main;
     }
 
     // Edge tiles and odd-K tail fallback.
@@ -141,39 +217,17 @@ kernel void mm_gemm_tiled(
         for (uint idx = tid; idx < 32 * 16; idx += 128) {
             uint r = idx >> 4, c = idx & 15;
             int32_t gm = bm + int32_t(r), gn = bn + int32_t(r), gk = k0 + int32_t(c);
-            tg.ab.As[r][c] = (gm < p.M && gk < p.K) ? X[(size_t)gm * p.K + gk] : 0.0f;
-            tg.ab.Bs[c][r] = (gn < p.N && gk < p.K)
+            As[r][c] = (gm < p.M && gk < p.K) ? X[(size_t)gm * p.K + gk] : 0.0f;
+            Bs[c][r] = (gn < p.N && gk < p.K)
                 ? (p.w_is_bf16 ? float(Wbf[(size_t)gn * p.K + gk]) : Wf[(size_t)gn * p.K + gk])
                 : 0.0f;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        mm_mma_tg_k16(acc, tg.ab.As, tg.ab.Bs, sg_r, sg_c);
+        mm_mma_tg_k16(acc, As, Bs, sg_r, sg_c);
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
-    for (uint i = 0; i < 2; ++i)
-        for (uint j = 0; j < 2; ++j)
-            simdgroup_store(acc[i][j], &tg.Cs[sg_r + i * 8][sg_c + j * 8], 33);
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    device const bfloat* Bbf = (device const bfloat*)Braw;
-    device const float*  Bf  = (device const float*)Braw;
-
-    for (uint idx = tid; idx < 32 * 32; idx += 128) {
-        uint r = idx >> 5;
-        uint c = idx & 31;
-        int32_t gm = bm + int32_t(r);
-        int32_t gn = bn + int32_t(c);
-        if (gm < p.M && gn < p.N) {
-            float v = tg.Cs[r][c];
-            if (p.has_bias) {
-                v += p.w_is_bf16 ? float(Bbf[gn]) : Bf[gn];
-            }
-            size_t yidx = (size_t)gm * p.N + gn;
-            if (p.add_res) v += Y[yidx];
-            Y[yidx] = v;
-        }
-    }
+    mm_reg_epilogue(acc, Braw, Y, p, bm, bn, sg_r, sg_c, lane);
 }
 
 struct NormParams {

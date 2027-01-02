@@ -33,6 +33,7 @@ pub const MmContext = struct {
     queue: ?*anyopaque = null,
     dummy_buf: ?*anyopaque = null,
     pso_gemm: ?*anyopaque = null,
+    pso_gemm_interior: ?*anyopaque = null,
     pso_layernorm: ?*anyopaque = null,
     pso_rmsnorm: ?*anyopaque = null,
     pso_act: ?*anyopaque = null,
@@ -63,6 +64,7 @@ pub const MmContext = struct {
 
         const pso_specs = [_]vc.PsoSpec{
             .{ .field = "pso_gemm", .kernel = "mm_gemm_tiled" },
+            .{ .field = "pso_gemm_interior", .kernel = "mm_gemm_interior", .required = false },
             .{ .field = "pso_layernorm", .kernel = "mm_layernorm" },
             .{ .field = "pso_rmsnorm", .kernel = "mm_rmsnorm" },
             .{ .field = "pso_act", .kernel = "mm_act" },
@@ -160,8 +162,10 @@ pub const MmContext = struct {
             .w_is_bf16 = if (w_is_bf16) 1 else 0,
             .add_res = if (add_residual) 1 else 0,
         };
+        const use_interior = (self.pso_gemm_interior != null) and
+            ((M & 31) == 0) and ((N & 31) == 0) and ((K & 15) == 0);
         var d = shim.Dispatch{
-            .pso = self.pso_gemm,
+            .pso = if (use_interior) self.pso_gemm_interior else self.pso_gemm,
             .grid = .{ @intCast(@divTrunc(N + 31, 32)), @intCast(@divTrunc(M + 31, 32)), 1 },
             .tg = .{ 128, 1, 1 },
         };
@@ -494,6 +498,46 @@ test "MmContext zero-MLX GEMM + LayerNorm + MHA numerical parity" {
             var ref: f32 = bs[n];
             for (0..K) |k| ref += xs[m * K + k] * ws[n * K + k];
             try std.testing.expect(@abs(ys[m * N + n] - ref) < 1e-4);
+        }
+    }
+
+    // Aligned 64x64x32 BF16 (0-B TG mm_gemm_interior) and unaligned 37x53x45 BF16 (mm_gemm_tiled) parity.
+    const Shape = struct { m: usize, n: usize, k: usize, add_res: bool };
+    const bf16_shapes = [_]Shape{
+        .{ .m = 64, .n = 64, .k = 32, .add_res = false },
+        .{ .m = 64, .n = 64, .k = 32, .add_res = true },
+        .{ .m = 37, .n = 53, .k = 45, .add_res = false },
+    };
+    for (bf16_shapes) |s| {
+        var bxb = try rt.allocBuf(s.m * s.k * @sizeOf(f32), false);
+        defer rt.freeBuf(&bxb);
+        var bwb = try rt.allocBuf(s.n * s.k * @sizeOf(u16), false);
+        defer rt.freeBuf(&bwb);
+        var bbb = try rt.allocBuf(s.n * @sizeOf(u16), false);
+        defer rt.freeBuf(&bbb);
+        var byb = try rt.allocBuf(s.m * s.n * @sizeOf(f32), false);
+        defer rt.freeBuf(&byb);
+
+        const xsp: [*]f32 = @ptrCast(@alignCast(bxb.ptr().?));
+        const wsp: [*]u16 = @ptrCast(@alignCast(bwb.ptr().?));
+        const bsp: [*]u16 = @ptrCast(@alignCast(bbb.ptr().?));
+        const ysp: [*]f32 = @ptrCast(@alignCast(byb.ptr().?));
+        for (0..s.m * s.k) |i| xsp[i] = @as(f32, @floatFromInt(@as(i32, @intCast(i % 19)) - 9)) * 0.07;
+        for (0..s.n * s.k) |i| wsp[i] = vc.f32ToBf16(@as(f32, @floatFromInt(@as(i32, @intCast(i % 17)) - 8)) * 0.05);
+        for (0..s.n) |i| bsp[i] = vc.f32ToBf16(@as(f32, @floatFromInt(@as(i32, @intCast(i % 11)) - 5)) * 0.03);
+        for (0..s.m * s.n) |i| ysp[i] = if (s.add_res) (@as(f32, @floatFromInt(@as(i32, @intCast(i % 7)) - 3)) * 0.25) else 0.0;
+
+        try mm.begin();
+        try mm.gemm(&bxb, &bwb, &bbb, &byb, @intCast(s.m), @intCast(s.n), @intCast(s.k), true, s.add_res);
+        try mm.commitAndWait();
+
+        for (0..s.m) |m| {
+            for (0..s.n) |n| {
+                const init_y: f32 = if (s.add_res) (@as(f32, @floatFromInt(@as(i32, @intCast((m * s.n + n) % 7)) - 3)) * 0.25) else 0.0;
+                var ref: f32 = vc.bf16ToF32(bsp[n]) + init_y;
+                for (0..s.k) |k| ref += xsp[m * s.k + k] * vc.bf16ToF32(wsp[n * s.k + k]);
+                try std.testing.expect(@abs(ysp[m * s.n + n] - ref) < 1e-4);
+            }
         }
     }
 }

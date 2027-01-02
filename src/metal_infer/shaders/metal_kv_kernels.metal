@@ -1,4 +1,8 @@
 
+#if defined(__METAL_VERSION__) && (__METAL_VERSION__ >= 310)
+#include <metal_simdgroup_matrix>
+#endif
+
 #ifndef DMLX_KV_PAGED_ONLY
 // ---------------------------------------------------------------------------
 // Generic KV Write: BF16 (linear or sliding-window ring buffer)
@@ -407,6 +411,619 @@ kernel void dmlx_kv_flash_split_q8_gs32(
         nullptr, nullptr, n_heads, n_kv_heads, head_dim, kv_cap, start_pos, is_sliding, sliding_window, 0, attn_scale, tgid, lane);
 }
 
+// ---------------------------------------------------------------------------
+// Shared Tree-Masked Split-K FlashDecoding (HD in {128, 256, 512}, BF16/Q8/Q4,
+// K==V, sliding ring window, causal & branched tree masks) + Split-K Merge.
+// ---------------------------------------------------------------------------
+struct DmlxKvTreeFlashParams {
+    int n_heads;
+    int n_kv_heads;
+    int head_dim;
+    int kv_cap;
+    int start_pos;
+    int is_sliding;
+    int sliding_window;
+    int L;
+    int kv_fmt; // 0=BF16, 1=Q4_GS32, 2=Q8_GS32
+    float attn_scale;
+    int n_splits;
+    int is_tree;
+    int out_is_f16;
+};
+
+kernel void dmlx_kv_flash_merge(
+    device const float *part_o   [[buffer(0)]],
+    device const float2 *part_ml [[buffer(1)]],
+    device void *out_raw         [[buffer(2)]],
+    constant int &n_heads        [[buffer(3)]],
+    constant int &head_dim       [[buffer(4)]],
+    constant int &out_is_f16     [[buffer(5)]],
+    constant int &n_splits       [[buffer(6)]],
+    uint2 tgid                   [[threadgroup_position_in_grid]],
+    uint d                       [[thread_index_in_threadgroup]])
+{
+    const int h = int(tgid.x);
+    const int t = int(tgid.y);
+    if (h >= n_heads || int(d) >= head_dim) return;
+    const size_t base = ((size_t)t * (size_t)n_heads + (size_t)h) * (size_t)n_splits;
+    const float res = dmlx_splitk_merge_dyn_elem(part_o, part_ml, base, n_splits, head_dim, d);
+    const size_t out_idx = ((size_t)t * (size_t)n_heads + (size_t)h) * (size_t)head_dim + (size_t)d;
+    if (out_is_f16 != 0) {
+        ((device half *)out_raw)[out_idx] = half(res);
+    } else {
+        ((device bfloat *)out_raw)[out_idx] = bfloat(res);
+    }
+}
+
+template <uint Q_PER_SG, uint V4>
+static inline void dmlx_kv_tree_flash_accum_step(
+    int kp,
+    const thread float4 kv_r[V4],
+    const thread float4 vv_r[V4],
+    const thread bool valid[Q_PER_SG],
+    const thread int k_beg[Q_PER_SG],
+    const thread int q_pos[Q_PER_SG],
+    const thread uint mask[Q_PER_SG],
+    const thread float4 qv[Q_PER_SG][V4],
+    thread float4 ov[Q_PER_SG][V4],
+    thread float mv[Q_PER_SG],
+    thread float lv[Q_PER_SG],
+    constant DmlxKvTreeFlashParams &p
+) {
+    #pragma unroll
+    for (uint qi = 0u; qi < Q_PER_SG; ++qi) {
+        if (valid[qi] && kp >= k_beg[qi] &&
+            (kp < p.start_pos || (p.is_tree ? (((mask[qi] >> uint(kp - p.start_pos)) & 1u) != 0u) : (kp <= q_pos[qi])))) {
+            float dp = 0.0f;
+            #pragma unroll
+            for (uint v = 0u; v < V4; ++v) dp += dot(qv[qi][v], kv_r[v]);
+            const float sc = simd_sum(dp);
+            const float mn = max(mv[qi], sc);
+            const float al = fast::exp2(mv[qi] - mn);
+            const float pv = fast::exp2(sc - mn);
+            lv[qi] = lv[qi] * al + pv;
+            #pragma unroll
+            for (uint v = 0u; v < V4; ++v) ov[qi][v] = fma(float4(pv), vv_r[v], ov[qi][v] * al);
+            mv[qi] = mn;
+        }
+    }
+}
+
+template <uint HD, uint Q_PER_SG, uint V4>
+static inline void dmlx_kv_tree_flash_store_epilogue(
+    const thread bool valid[Q_PER_SG],
+    const thread int t_idx[Q_PER_SG],
+    const thread int h_idx[Q_PER_SG],
+    const thread float4 ov[Q_PER_SG][V4],
+    const thread float mv[Q_PER_SG],
+    const thread float lv[Q_PER_SG],
+    int sp, uint d0, uint lane,
+    constant DmlxKvTreeFlashParams &p,
+    device float *part_o,
+    device float2 *part_ml,
+    device void *attn_out
+) {
+    #pragma unroll
+    for (uint qi = 0u; qi < Q_PER_SG; ++qi) {
+        if (!valid[qi]) continue;
+        if (p.n_splits == 1) {
+            const float inv = (lv[qi] > 0.0f) ? (1.0f / lv[qi]) : 0.0f;
+            const size_t base = ((size_t)t_idx[qi] * (size_t)p.n_heads + (size_t)h_idx[qi]) * HD + d0;
+            if (p.out_is_f16 != 0) {
+                device half4 *o4 = (device half4 *)((device half *)attn_out + base);
+                #pragma unroll
+                for (uint v = 0u; v < V4; ++v) o4[v] = half4(ov[qi][v] * inv);
+            } else {
+                device bfloat4 *o4 = (device bfloat4 *)((device bfloat *)attn_out + base);
+                #pragma unroll
+                for (uint v = 0u; v < V4; ++v) o4[v] = bfloat4(ov[qi][v] * inv);
+            }
+        } else {
+            const size_t ps = ((size_t)t_idx[qi] * (size_t)p.n_heads + (size_t)h_idx[qi]) * (size_t)p.n_splits + (size_t)sp;
+            if (lane == 0u) part_ml[ps] = float2(mv[qi] > -1e30f ? (mv[qi] * 0.6931471805599453f) : -1e38f, lv[qi]);
+            device float4 *po4 = (device float4 *)(part_o + ps * HD + d0);
+            #pragma unroll
+            for (uint v = 0u; v < V4; ++v) po4[v] = ov[qi][v];
+        }
+    }
+}
+
+// Register-resident direct-L1 Tree FlashDecoding (0 B TG, 0 barriers, early-exit idle SGs).
+// Supports HD in {128, 256, 512}, FMT in {0=BF16, 2=Q8_GS32}, K==V, sliding window, and tree masks.
+template <uint HD, int FMT, bool K_EQ_V>
+kernel void dmlx_kv_tree_flash_direct_tpl(
+    device const float *q_buf              [[buffer(0)]],
+    device const void *k_data_raw          [[buffer(1)]],
+    device const bfloat2 *k_meta           [[buffer(2)]],
+    device const void *v_data_raw          [[buffer(3)]],
+    device const bfloat2 *v_meta           [[buffer(4)]],
+    device float *part_o                   [[buffer(5)]],
+    device float2 *part_ml                 [[buffer(6)]],
+    device const uint *tree_masks          [[buffer(7)]],
+    device const int *depths               [[buffer(8)]],
+    constant DmlxKvTreeFlashParams &p      [[buffer(9)]],
+    device void *attn_out                  [[buffer(10)]],
+    uint3 tgid                             [[threadgroup_position_in_grid]],
+    uint sg                                [[simdgroup_index_in_threadgroup]],
+    uint lane                              [[thread_index_in_simdgroup]])
+{
+    constexpr uint Q_PER_SG = (HD == 512u) ? 1u : 2u;
+    constexpr uint V4 = HD >> 7u;
+    constexpr uint GROUPS_PER_ROW = HD >> 5u;
+
+    const int kvh = int(tgid.x), q_grp = int(tgid.y), sp = int(tgid.z);
+    if (kvh >= p.n_kv_heads || sp >= p.n_splits) return;
+    const int gqa = p.n_heads / p.n_kv_heads, total_q = gqa * p.L;
+    const int first_q = q_grp * int(8u * Q_PER_SG) + int(sg * Q_PER_SG);
+    if (first_q >= total_q) return;
+
+    const int tg_k_begin = p.is_sliding ? max(0, p.start_pos - p.sliding_window + 1) : 0;
+    const int tg_k_end = p.start_pos + p.L;
+    const int chunk = (tg_k_end - tg_k_begin + p.n_splits - 1) / p.n_splits;
+    const int s_begin = tg_k_begin + sp * chunk;
+    const int s_end = min(tg_k_end, s_begin + chunk);
+    const uint d0 = lane * (V4 * 4u);
+    const uint lg_idx = d0 >> 5u;
+
+    bool valid[Q_PER_SG];
+    int t_idx[Q_PER_SG], h_idx[Q_PER_SG], q_pos[Q_PER_SG], k_beg[Q_PER_SG];
+    uint mask[Q_PER_SG];
+    float4 qv[Q_PER_SG][V4], ov[Q_PER_SG][V4];
+    float mv[Q_PER_SG], lv[Q_PER_SG];
+    const float scale_log2 = p.attn_scale * 1.4426950408889634f;
+    #pragma unroll
+    for (uint qi = 0u; qi < Q_PER_SG; ++qi) {
+        const int q_idx = first_q + int(qi);
+        valid[qi] = (q_idx < total_q);
+        t_idx[qi] = valid[qi] ? (q_idx / gqa) : 0;
+        h_idx[qi] = valid[qi] ? (kvh * gqa + (q_idx % gqa)) : 0;
+        q_pos[qi] = valid[qi] ? (p.start_pos + (p.is_tree ? depths[t_idx[qi]] : t_idx[qi])) : 0;
+        k_beg[qi] = p.is_sliding ? max(0, q_pos[qi] - p.sliding_window + 1) : 0;
+        mask[qi] = (valid[qi] && p.is_tree) ? tree_masks[t_idx[qi]] : 0u;
+        mv[qi] = -1e38f;
+        lv[qi] = 0.0f;
+        device const float4 *qh = (device const float4 *)(q_buf + ((size_t)t_idx[qi] * (size_t)p.n_heads + (size_t)h_idx[qi]) * HD + d0);
+        #pragma unroll
+        for (uint v = 0u; v < V4; ++v) {
+            qv[qi][v] = valid[qi] ? (qh[v] * scale_log2) : float4(0.0f);
+            ov[qi][v] = float4(0.0f);
+        }
+    }
+
+    const bool same_kv = K_EQ_V || ((k_data_raw == v_data_raw) && (FMT == 0 || k_meta == v_meta));
+    const size_t head_slot_base = (size_t)kvh * (size_t)p.kv_cap;
+    device const bfloat *k_bf16 = (device const bfloat *)k_data_raw;
+    device const bfloat *v_bf16 = (device const bfloat *)v_data_raw;
+    device const uchar *k_q8 = (device const uchar *)k_data_raw;
+    device const uchar *v_q8 = (device const uchar *)v_data_raw;
+
+    for (int kp = s_begin; kp < s_end; ++kp) {
+        const int slot = p.is_sliding ? (kp % p.kv_cap) : kp;
+        const size_t sidx = head_slot_base + (size_t)slot;
+        const size_t el = sidx * HD + (size_t)d0;
+        float4 kv_r[V4], vv_r[V4];
+        if (FMT == 0) {
+            device const bfloat4 *kp4 = (device const bfloat4 *)(k_bf16 + el);
+            device const bfloat4 *vp4 = (device const bfloat4 *)(v_bf16 + el);
+            #pragma unroll
+            for (uint v = 0u; v < V4; ++v) kv_r[v] = float4(kp4[v]);
+            #pragma unroll
+            for (uint v = 0u; v < V4; ++v) vv_r[v] = same_kv ? kv_r[v] : float4(vp4[v]);
+        } else {
+            const size_t sb = sidx * GROUPS_PER_ROW + (size_t)lg_idx;
+            const bfloat2 ksb = k_meta[sb];
+            const float ksc = float(ksb.x), kbi = float(ksb.y);
+            device const uchar4 *kp4 = (device const uchar4 *)(k_q8 + el);
+            #pragma unroll
+            for (uint v = 0u; v < V4; ++v) kv_r[v] = fma(float4(kp4[v]), ksc, kbi);
+            if (same_kv) {
+                #pragma unroll
+                for (uint v = 0u; v < V4; ++v) vv_r[v] = kv_r[v];
+            } else {
+                const bfloat2 vsb = v_meta[sb];
+                const float vsc = float(vsb.x), vbi = float(vsb.y);
+                device const uchar4 *vp4 = (device const uchar4 *)(v_q8 + el);
+                #pragma unroll
+                for (uint v = 0u; v < V4; ++v) vv_r[v] = fma(float4(vp4[v]), vsc, vbi);
+            }
+        }
+        dmlx_kv_tree_flash_accum_step<Q_PER_SG, V4>(kp, kv_r, vv_r, valid, k_beg, q_pos, mask, qv, ov, mv, lv, p);
+    }
+    dmlx_kv_tree_flash_store_epilogue<HD, Q_PER_SG, V4>(valid, t_idx, h_idx, ov, mv, lv, sp, d0, lane, p, part_o, part_ml, attn_out);
+}
+
+// Cooperative TG-staged Tree FlashDecoding for HD=512 (BK=4, 8 KiB when K_EQ_V, 16 KiB otherwise).
+template <uint HD, int FMT, bool K_EQ_V>
+kernel void dmlx_kv_tree_flash_staged_tpl(
+    device const float *q_buf              [[buffer(0)]],
+    device const void *k_data_raw          [[buffer(1)]],
+    device const bfloat2 *k_meta           [[buffer(2)]],
+    device const void *v_data_raw          [[buffer(3)]],
+    device const bfloat2 *v_meta           [[buffer(4)]],
+    device float *part_o                   [[buffer(5)]],
+    device float2 *part_ml                 [[buffer(6)]],
+    device const uint *tree_masks          [[buffer(7)]],
+    device const int *depths               [[buffer(8)]],
+    constant DmlxKvTreeFlashParams &p      [[buffer(9)]],
+    device void *attn_out                  [[buffer(10)]],
+    uint3 tgid                             [[threadgroup_position_in_grid]],
+    uint tid                               [[thread_index_in_threadgroup]],
+    uint sg                                [[simdgroup_index_in_threadgroup]],
+    uint lane                              [[thread_index_in_simdgroup]])
+{
+    constexpr uint Q_PER_SG = (HD == 512u) ? 1u : 2u;
+    constexpr uint BK = 4u;
+    constexpr uint V4 = HD >> 7u;
+    constexpr uint GROUPS_PER_ROW = HD >> 5u;
+
+    const int kvh = int(tgid.x), q_grp = int(tgid.y), sp = int(tgid.z);
+    if (kvh >= p.n_kv_heads || sp >= p.n_splits) return;
+
+    const int gqa = p.n_heads / p.n_kv_heads;
+    const int total_q = gqa * p.L;
+    const int tg_k_begin = p.is_sliding ? max(0, p.start_pos - p.sliding_window + 1) : 0;
+    const int tg_k_end = p.start_pos + p.L;
+    const int chunk = (tg_k_end - tg_k_begin + p.n_splits - 1) / p.n_splits;
+    const int s_begin = tg_k_begin + sp * chunk;
+    const int s_end = min(tg_k_end, s_begin + chunk);
+    const uint d0 = lane * (V4 * 4u);
+
+    bool valid[Q_PER_SG];
+    int t_idx[Q_PER_SG], h_idx[Q_PER_SG], q_pos[Q_PER_SG], k_beg[Q_PER_SG];
+    uint mask[Q_PER_SG];
+    float4 qv[Q_PER_SG][V4], ov[Q_PER_SG][V4];
+    float mv[Q_PER_SG], lv[Q_PER_SG];
+
+    const float scale_log2 = p.attn_scale * 1.4426950408889634f;
+    #pragma unroll
+    for (uint qi = 0u; qi < Q_PER_SG; ++qi) {
+        const int q_idx = q_grp * int(8u * Q_PER_SG) + int(sg * Q_PER_SG + qi);
+        valid[qi] = (q_idx < total_q);
+        t_idx[qi] = valid[qi] ? (q_idx / gqa) : 0;
+        h_idx[qi] = valid[qi] ? (kvh * gqa + (q_idx % gqa)) : 0;
+        q_pos[qi] = valid[qi] ? (p.start_pos + (p.is_tree ? depths[t_idx[qi]] : t_idx[qi])) : 0;
+        k_beg[qi] = p.is_sliding ? max(0, q_pos[qi] - p.sliding_window + 1) : 0;
+        mask[qi] = (valid[qi] && p.is_tree) ? tree_masks[t_idx[qi]] : 0u;
+        mv[qi] = -1e38f;
+        lv[qi] = 0.0f;
+        device const float4 *qh = (device const float4 *)(q_buf + ((size_t)t_idx[qi] * (size_t)p.n_heads + (size_t)h_idx[qi]) * HD + d0);
+        #pragma unroll
+        for (uint v = 0u; v < V4; ++v) {
+            qv[qi][v] = valid[qi] ? (qh[v] * scale_log2) : float4(0.0f);
+            ov[qi][v] = float4(0.0f);
+        }
+    }
+
+    threadgroup float ks[BK * HD];
+    threadgroup float vs[K_EQ_V ? 1u : (BK * HD)];
+
+    const size_t head_slot_base = (size_t)kvh * (size_t)p.kv_cap;
+    device const bfloat *k_bf16 = (device const bfloat *)k_data_raw;
+    device const bfloat *v_bf16 = (device const bfloat *)v_data_raw;
+    device const uchar *k_q8 = (device const uchar *)k_data_raw;
+    device const uchar *v_q8 = (device const uchar *)v_data_raw;
+    constexpr uint V4_PER_ROW = HD >> 2u;
+    constexpr uint LB_SHIFT = (HD == 256u) ? 6u : 7u;
+    constexpr int LB_STRIDE = (HD == 256u) ? 4 : 2;
+    const int lb_base = int(tid >> LB_SHIFT);
+    const uint ld_off = (tid & (V4_PER_ROW - 1u)) << 2u;
+    const uint lg_idx = ld_off >> 5u;
+
+    for (int kp0 = s_begin; kp0 < s_end; kp0 += int(BK)) {
+        const int bk = min(int(BK), s_end - kp0);
+        #pragma unroll
+        for (int lb_idx = lb_base; lb_idx < int(BK); lb_idx += LB_STRIDE) {
+            if (lb_idx < bk) {
+                const int kp = kp0 + lb_idx;
+                const int slot = p.is_sliding ? (kp % p.kv_cap) : kp;
+                const size_t sidx = head_slot_base + (size_t)slot;
+                const size_t el = sidx * HD + (size_t)ld_off;
+                threadgroup float4 *kdst = (threadgroup float4 *)(ks + (uint)lb_idx * HD + ld_off);
+                if (FMT == 0) {
+                    *kdst = float4(*((device const bfloat4 *)(k_bf16 + el)));
+                    if (!K_EQ_V) *((threadgroup float4 *)(vs + (uint)lb_idx * HD + ld_off)) = float4(*((device const bfloat4 *)(v_bf16 + el)));
+                } else {
+                    const size_t sb = sidx * GROUPS_PER_ROW + (size_t)lg_idx;
+                    const bfloat2 ksb = k_meta[sb];
+                    *kdst = fma(float4(*((device const uchar4 *)(k_q8 + el))), float(ksb.x), float(ksb.y));
+                    if (!K_EQ_V) {
+                        const bfloat2 vsb = v_meta[sb];
+                        *((threadgroup float4 *)(vs + (uint)lb_idx * HD + ld_off)) = fma(float4(*((device const uchar4 *)(v_q8 + el))), float(vsb.x), float(vsb.y));
+                    }
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (int b = 0; b < bk; ++b) {
+            const int kp = kp0 + b;
+            const threadgroup float4 *kt = (const threadgroup float4 *)(ks + (uint)b * HD + d0);
+            const threadgroup float4 *vt = K_EQ_V ? kt : (const threadgroup float4 *)(vs + (uint)b * HD + d0);
+            float4 kv_r[V4], vv_r[V4];
+            #pragma unroll
+            for (uint v = 0u; v < V4; ++v) {
+                kv_r[v] = kt[v];
+                vv_r[v] = K_EQ_V ? kv_r[v] : vt[v];
+            }
+            dmlx_kv_tree_flash_accum_step<Q_PER_SG, V4>(kp, kv_r, vv_r, valid, k_beg, q_pos, mask, qv, ov, mv, lv, p);
+        }
+        if (kp0 + int(BK) < s_end) threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    dmlx_kv_tree_flash_store_epilogue<HD, Q_PER_SG, V4>(valid, t_idx, h_idx, ov, mv, lv, sp, d0, lane, p, part_o, part_ml, attn_out);
+}
+
+#define DMLX_INST_TREE_FLASH_DIRECT(NAME, HD, FMT, KEQV) \
+    template [[host_name(#NAME)]] kernel void dmlx_kv_tree_flash_direct_tpl<HD, FMT, KEQV>( \
+        device const float *, device const void *, device const bfloat2 *, device const void *, device const bfloat2 *, \
+        device float *, device float2 *, device const uint *, device const int *, constant DmlxKvTreeFlashParams &, \
+        device void *, uint3, uint, uint);
+
+DMLX_INST_TREE_FLASH_DIRECT(dmlx_kv_tree_flash_split_bf16_hd128,      128u, 0, false)
+DMLX_INST_TREE_FLASH_DIRECT(dmlx_kv_tree_flash_split_q8_hd128,        128u, 2, false)
+DMLX_INST_TREE_FLASH_DIRECT(dmlx_kv_tree_flash_split_bf16_hd256,      256u, 0, false)
+DMLX_INST_TREE_FLASH_DIRECT(dmlx_kv_tree_flash_split_q8_hd256,        256u, 2, false)
+// Measured on M4 Pro (GQA=8, HD=512): Direct-L1 wins BF16 K==V (1.05-1.29x, 0 B TG),
+// while cooperative BK=4 TG staging wins Q8_GS32 (avoids 8x dequant amplification) and BF16 K!=V L=1.
+DMLX_INST_TREE_FLASH_DIRECT(dmlx_kv_tree_flash_split_bf16_hd512_keqv, 512u, 0, true)
+#undef DMLX_INST_TREE_FLASH_DIRECT
+
+#define DMLX_INST_TREE_FLASH_STAGED(NAME, HD, FMT, KEQV) \
+    template [[host_name(#NAME)]] kernel void dmlx_kv_tree_flash_staged_tpl<HD, FMT, KEQV>( \
+        device const float *, device const void *, device const bfloat2 *, device const void *, device const bfloat2 *, \
+        device float *, device float2 *, device const uint *, device const int *, constant DmlxKvTreeFlashParams &, \
+        device void *, uint3, uint, uint, uint);
+
+DMLX_INST_TREE_FLASH_STAGED(dmlx_kv_tree_flash_split_bf16_hd512,      512u, 0, false)
+DMLX_INST_TREE_FLASH_STAGED(dmlx_kv_tree_flash_split_q8_hd512,        512u, 2, false)
+DMLX_INST_TREE_FLASH_STAGED(dmlx_kv_tree_flash_split_q8_hd512_keqv,   512u, 2, true)
+#undef DMLX_INST_TREE_FLASH_STAGED
+
+// Generic tree-masked Split-K FlashDecoding fallback for arbitrary head_dim <= 512 and Q4_GS32.
+template <int FMT>
+kernel void dmlx_kv_tree_flash_generic_tpl(
+    device const float *q_buf              [[buffer(0)]],
+    device const void *k_data_raw          [[buffer(1)]],
+    device const bfloat2 *k_meta           [[buffer(2)]],
+    device const void *v_data_raw          [[buffer(3)]],
+    device const bfloat2 *v_meta           [[buffer(4)]],
+    device float *part_o                   [[buffer(5)]],
+    device float2 *part_ml                 [[buffer(6)]],
+    device const uint *tree_masks          [[buffer(7)]],
+    device const int *depths               [[buffer(8)]],
+    constant DmlxKvTreeFlashParams &p      [[buffer(9)]],
+    uint3 tgid                             [[threadgroup_position_in_grid]],
+    uint lane                              [[thread_index_in_simdgroup]])
+{
+    dmlx_kv_flash_split_core<FMT, true>(q_buf, k_data_raw, k_meta, v_data_raw, v_meta, part_o, part_ml,
+        tree_masks, depths, p.n_heads, p.n_kv_heads, p.head_dim, p.kv_cap, p.start_pos, p.is_sliding, p.sliding_window, p.L, p.attn_scale, tgid, lane);
+}
+
+template [[host_name("dmlx_kv_tree_flash_split_bf16")]]
+kernel void dmlx_kv_tree_flash_generic_tpl<0>(
+    device const float *, device const void *, device const bfloat2 *, device const void *, device const bfloat2 *,
+    device float *, device float2 *, device const uint *, device const int *, constant DmlxKvTreeFlashParams &, uint3, uint);
+template [[host_name("dmlx_kv_tree_flash_split_q4")]]
+kernel void dmlx_kv_tree_flash_generic_tpl<1>(
+    device const float *, device const void *, device const bfloat2 *, device const void *, device const bfloat2 *,
+    device float *, device float2 *, device const uint *, device const int *, constant DmlxKvTreeFlashParams &, uint3, uint);
+template [[host_name("dmlx_kv_tree_flash_split_q8")]]
+kernel void dmlx_kv_tree_flash_generic_tpl<2>(
+    device const float *, device const void *, device const bfloat2 *, device const void *, device const bfloat2 *,
+    device float *, device float2 *, device const uint *, device const int *, constant DmlxKvTreeFlashParams &, uint3, uint);
+
+#if defined(__METAL_VERSION__) && (__METAL_VERSION__ >= 310)
+// Hardware FP32 MMA Split-K Tree FlashDecoding for HD in {128, 256, 512} (BF16/Q8_GS32).
+// Uses 1 SG/head for HD in {128, 256} and 2 SGs/head across 256-dim halves for HD=512.
+template <uint HD>
+kernel void dmlx_kv_tree_sdpa_split_mma_tpl(
+    device const float *q_buf              [[buffer(0)]],
+    device const void *k_data_raw          [[buffer(1)]],
+    device const bfloat2 *k_meta           [[buffer(2)]],
+    device const void *v_data_raw          [[buffer(3)]],
+    device const bfloat2 *v_meta           [[buffer(4)]],
+    device float *part_o                   [[buffer(5)]],
+    device float2 *part_ml                 [[buffer(6)]],
+    device const uint *tree_masks          [[buffer(7)]],
+    device const int *depths               [[buffer(8)]],
+    constant DmlxKvTreeFlashParams &p      [[buffer(9)]],
+    uint3 tgid                             [[threadgroup_position_in_grid]],
+    uint tid                               [[thread_index_in_threadgroup]],
+    uint sg                                [[simdgroup_index_in_threadgroup]],
+    uint lane                              [[thread_index_in_simdgroup]])
+{
+    constexpr bool SPLIT_D = (HD == 512u);
+    constexpr uint BK = 16u;
+    constexpr uint DF_SLICE = SPLIT_D ? 32u : (HD >> 3u);
+    constexpr uint KT = 2u;
+    constexpr uint LDK = HD + 8u;
+    constexpr uint V4_PER_ROW = HD >> 2u;
+    constexpr uint V4_SHIFT = (HD == 128u) ? 5u : (SPLIT_D ? 7u : 6u);
+    constexpr uint TOTAL_V4 = BK * V4_PER_ROW;
+    constexpr uint GROUPS_PER_ROW = HD >> 5u;
+    constexpr uint MAX_H_TG = SPLIT_D ? 4u : 8u;
+
+    const uint gqa = uint(p.n_heads / p.n_kv_heads);
+    const uint heads_per_tg = min(gqa, MAX_H_TG);
+    const uint head_groups = (gqa + MAX_H_TG - 1u) / MAX_H_TG;
+    const uint nt = heads_per_tg * (SPLIT_D ? 2u : 1u) * 32u;
+
+    const uint kvh = tgid.x / head_groups;
+    const uint grp = tgid.x % head_groups;
+    const uint row0 = tgid.y * 8u;
+    const uint sp = tgid.z;
+    if (kvh >= uint(p.n_kv_heads) || int(row0) >= p.L || int(sp) >= p.n_splits) return;
+
+    const uint local_h = SPLIT_D ? (sg >> 1u) : sg;
+    const uint sg_half = SPLIT_D ? (sg & 1u) : 0u;
+    const uint d_off = sg_half * 256u;
+    const uint h = kvh * gqa + grp * heads_per_tg + local_h;
+    const bool head_ok = (h < (kvh + 1u) * gqa) && (int(h) < p.n_heads);
+    const uint h_clamped = min(h, uint(p.n_heads - 1));
+    const uint fm = dmlx_mma_fm(lane);
+    const uint fn = dmlx_mma_fn(lane);
+    const uint row = row0 + fm;
+    const bool row_ok = (int(row) < p.L) && head_ok;
+    const uint r_clamped = min(row, uint(p.L - 1));
+
+    const int q_pos = p.start_pos + (p.is_tree ? depths[r_clamped] : int(r_clamped));
+    const int k_beg = p.is_sliding ? max(0, q_pos - p.sliding_window + 1) : 0;
+    const uint mask = p.is_tree ? tree_masks[r_clamped] : 0u;
+
+    const int tg_k_begin = p.is_sliding ? max(0, p.start_pos - p.sliding_window + 1) : 0;
+    const int tg_k_end = p.start_pos + p.L;
+    const int chunk = (tg_k_end - tg_k_begin + p.n_splits - 1) / p.n_splits;
+    const int s_begin = tg_k_begin + int(sp) * chunk;
+    const int s_end = min(tg_k_end, s_begin + chunk);
+
+    device const float *qrow = q_buf + ((size_t)r_clamped * (size_t)p.n_heads + (size_t)h_clamped) * HD + d_off + fn;
+    bfloat2 q_reg[DF_SLICE];
+    #pragma clang loop unroll(full)
+    for (uint d = 0u; d < DF_SLICE; ++d) {
+        q_reg[d] = row_ok ? bfloat2(bfloat(qrow[d * 8u]), bfloat(qrow[d * 8u + 1u])) : bfloat2(bfloat(0.0f));
+    }
+
+    simdgroup_matrix<float, 8, 8> of[DF_SLICE];
+    #pragma clang loop unroll(full)
+    for (uint d = 0u; d < DF_SLICE; ++d) of[d] = simdgroup_matrix<float, 8, 8>(0.0f);
+    float m = -1e38f;
+    float l = 0.0f;
+
+    threadgroup bfloat ks[BK * LDK];
+    threadgroup bfloat vs[SPLIT_D ? 1u : (BK * LDK)];
+    threadgroup float2 s_red[SPLIT_D ? 4u : 1u][2][2][32];
+
+    const bool k_eq_v = (k_data_raw == v_data_raw) && (p.kv_fmt == 0 || k_meta == v_meta);
+    const size_t head_slot_base = (size_t)kvh * (size_t)p.kv_cap;
+    device const bfloat *k_bf16 = (device const bfloat *)k_data_raw;
+    device const bfloat *v_bf16 = (device const bfloat *)v_data_raw;
+    device const uchar *k_q8 = (device const uchar *)k_data_raw;
+    device const uchar *v_q8 = (device const uchar *)v_data_raw;
+    const float scale_log2 = p.attn_scale * 1.4426950408889634f;
+
+    for (int j0 = s_begin; j0 < s_end; j0 += int(BK)) {
+        for (uint i = tid; i < TOTAL_V4; i += nt) {
+            const uint r = i >> V4_SHIFT;
+            const uint c4 = (i & (V4_PER_ROW - 1u)) << 2u;
+            const int kp = j0 + int(r);
+            bfloat4 kv4 = bfloat4(bfloat(0.0f));
+            bfloat4 vv4 = bfloat4(bfloat(0.0f));
+            if (kp < s_end) {
+                const int slot = p.is_sliding ? (kp % p.kv_cap) : kp;
+                const size_t sidx = head_slot_base + (size_t)slot;
+                const size_t el = sidx * HD + (size_t)c4;
+                if (p.kv_fmt == 0) {
+                    kv4 = *((device const bfloat4 *)(k_bf16 + el));
+                    if (!SPLIT_D && !k_eq_v) vv4 = *((device const bfloat4 *)(v_bf16 + el));
+                } else {
+                    const size_t sb = sidx * GROUPS_PER_ROW + (size_t)(c4 >> 5u);
+                    const bfloat2 ksb = k_meta[sb];
+                    const uchar4 kq = *((device const uchar4 *)(k_q8 + el));
+                    const float ks_s = float(ksb.x), ks_b = float(ksb.y);
+                    kv4 = bfloat4(bfloat(float(kq[0])*ks_s+ks_b), bfloat(float(kq[1])*ks_s+ks_b),
+                                  bfloat(float(kq[2])*ks_s+ks_b), bfloat(float(kq[3])*ks_s+ks_b));
+                    if (!SPLIT_D && !k_eq_v) {
+                        const bfloat2 vsb = v_meta[sb];
+                        const uchar4 vq = *((device const uchar4 *)(v_q8 + el));
+                        const float vs_s = float(vsb.x), vs_b = float(vsb.y);
+                        vv4 = bfloat4(bfloat(float(vq[0])*vs_s+vs_b), bfloat(float(vq[1])*vs_s+vs_b),
+                                      bfloat(float(vq[2])*vs_s+vs_b), bfloat(float(vq[3])*vs_s+vs_b));
+                    }
+                }
+            }
+            *((threadgroup bfloat4 *)(ks + r * LDK + c4)) = kv4;
+            if (!SPLIT_D && !k_eq_v) *((threadgroup bfloat4 *)(vs + r * LDK + c4)) = vv4;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        simdgroup_matrix<float, 8, 8> sf[KT];
+        dmlx_mma_qk_8x8<KT, DF_SLICE, LDK>(q_reg, ks + d_off, sf);
+        if (SPLIT_D) {
+            s_red[local_h][sg_half][0][lane] = float2(sf[0].thread_elements()[0], sf[0].thread_elements()[1]);
+            s_red[local_h][sg_half][1][lane] = float2(sf[1].thread_elements()[0], sf[1].thread_elements()[1]);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+
+        float tmax = -INFINITY;
+        #pragma clang loop unroll(full)
+        for (uint t = 0u; t < KT; ++t) {
+            const float2 sum_t = SPLIT_D
+                ? (s_red[local_h][0][t][lane] + s_red[local_h][1][t][lane])
+                : float2(sf[t].thread_elements()[0], sf[t].thread_elements()[1]);
+            const float raw_s[2] = { sum_t.x, sum_t.y };
+            #pragma clang loop unroll(full)
+            for (uint e = 0u; e < 2u; ++e) {
+                const int kp = j0 + int(t * 8u + fn + e);
+                const bool vis = row_ok && (kp < s_end) && (kp >= k_beg) &&
+                    (kp < p.start_pos || (p.is_tree ? (((mask >> uint(kp - p.start_pos)) & 1u) != 0u) : (kp <= q_pos)));
+                const float s = vis ? (raw_s[e] * scale_log2) : -INFINITY;
+                sf[t].thread_elements()[e] = s;
+                tmax = max(tmax, s);
+            }
+        }
+        simdgroup_matrix<bfloat, 8, 8> pb[KT];
+        dmlx_mma_online_softmax_rescale_8x8<KT, DF_SLICE>(sf, tmax, m, l, pb, of);
+        if (SPLIT_D && !k_eq_v) {
+            for (uint i = tid; i < TOTAL_V4; i += nt) {
+                const uint r = i >> V4_SHIFT;
+                const uint c4 = (i & (V4_PER_ROW - 1u)) << 2u;
+                const int kp = j0 + int(r);
+                bfloat4 vv4 = bfloat4(bfloat(0.0f));
+                if (kp < s_end) {
+                    const int slot = p.is_sliding ? (kp % p.kv_cap) : kp;
+                    const size_t sidx = head_slot_base + (size_t)slot;
+                    const size_t el = sidx * HD + (size_t)c4;
+                    if (p.kv_fmt == 0) {
+                        vv4 = *((device const bfloat4 *)(v_bf16 + el));
+                    } else {
+                        const size_t sb = sidx * GROUPS_PER_ROW + (size_t)(c4 >> 5u);
+                        const bfloat2 vsb = v_meta[sb];
+                        const uchar4 vq = *((device const uchar4 *)(v_q8 + el));
+                        const float vs_s = float(vsb.x), vs_b = float(vsb.y);
+                        vv4 = bfloat4(bfloat(float(vq[0])*vs_s+vs_b), bfloat(float(vq[1])*vs_s+vs_b),
+                                      bfloat(float(vq[2])*vs_s+vs_b), bfloat(float(vq[3])*vs_s+vs_b));
+                    }
+                }
+                *((threadgroup bfloat4 *)(ks + r * LDK + c4)) = vv4;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        const threadgroup bfloat *v_stage = (SPLIT_D || k_eq_v) ? ks : vs;
+        dmlx_mma_pv_8x8<KT, DF_SLICE, LDK>(pb, v_stage + d_off, of);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    if (row_ok) {
+        const size_t ps = ((size_t)row * (size_t)p.n_heads + (size_t)h) * (size_t)p.n_splits + (size_t)sp;
+        if ((!SPLIT_D || sg_half == 0u) && fn == 0u) {
+            part_ml[ps] = float2(m > -1e30f ? (m * 0.6931471805599453f) : -1e38f, l);
+        }
+        device float *po = part_o + ps * HD + d_off + fn;
+        #pragma clang loop unroll(full)
+        for (uint d = 0u; d < DF_SLICE; ++d) {
+            po[d * 8u + 0u] = of[d].thread_elements()[0];
+            po[d * 8u + 1u] = of[d].thread_elements()[1];
+        }
+    }
+}
+
+template [[host_name("dmlx_kv_tree_sdpa_split_mma_hd128")]]
+kernel void dmlx_kv_tree_sdpa_split_mma_tpl<128u>(
+    device const float *, device const void *, device const bfloat2 *, device const void *, device const bfloat2 *,
+    device float *, device float2 *, device const uint *, device const int *, constant DmlxKvTreeFlashParams &,
+    uint3, uint, uint, uint);
+template [[host_name("dmlx_kv_tree_sdpa_split_mma_hd256")]]
+kernel void dmlx_kv_tree_sdpa_split_mma_tpl<256u>(
+    device const float *, device const void *, device const bfloat2 *, device const void *, device const bfloat2 *,
+    device float *, device float2 *, device const uint *, device const int *, constant DmlxKvTreeFlashParams &,
+    uint3, uint, uint, uint);
+template [[host_name("dmlx_kv_tree_sdpa_split_mma_hd512")]]
+kernel void dmlx_kv_tree_sdpa_split_mma_tpl<512u>(
+    device const float *, device const void *, device const bfloat2 *, device const void *, device const bfloat2 *,
+    device float *, device float2 *, device const uint *, device const int *, constant DmlxKvTreeFlashParams &,
+    uint3, uint, uint, uint);
+#endif // __METAL_VERSION__ >= 310
+
 struct DmlxCompactDenseKvParams {
     int n_kv_heads;
     int head_dim;
@@ -531,7 +1148,6 @@ kernel void dmlx_kv_compact_dense_gpu(
 #endif // !DMLX_KV_PAGED_ONLY
 
 #ifndef DMLX_KV_DENSE_ONLY
-#include <metal_simdgroup_matrix>
 // Unified Block-Paged Hadamard-Q8 KV + DC-Box + Super-Box Kernels (BLOCK=16)
 
 struct DmlxKvSealParams {

@@ -141,22 +141,6 @@ const G4QkNormRopeParamsHost = extern struct {
     is_sliding: i32,
 };
 
-const G4TreeSdpaParamsHost = extern struct {
-    n_heads: i32,
-    n_kv_heads: i32,
-    head_dim: i32,
-    kv_cap: i32,
-    start_pos: i32,
-    is_sliding: i32,
-    sliding_window: i32,
-    L: i32,
-    kv_fmt: i32,
-    attn_scale: f32,
-    n_splits: i32,
-    is_tree: i32,
-    out_is_f16: i32,
-};
-
 const G4LinearBuf = vc.LinearBuf;
 
 const G4LayerBuf = struct {
@@ -218,13 +202,6 @@ const Gemma4EngineImpl = struct {
     p_ane_post_norm: ?*anyopaque = null,
     p_qk_norm_rope: ?*anyopaque = null,
     p_geglu_ew: ?*anyopaque = null,
-    p_flash_merge: ?*anyopaque = null,
-    p_tree_flash_split: ?*anyopaque = null,
-    p_tree_flash_shared_hd256: ?*anyopaque = null,
-    p_tree_flash_shared_hd512: ?*anyopaque = null,
-    p_tree_flash_shared_hd512_keqv: ?*anyopaque = null,
-    p_tree_sdpa_mma_hd256: ?*anyopaque = null,
-    p_tree_sdpa_mma_hd512: ?*anyopaque = null,
     p_tree_accept_batch: ?*anyopaque = null,
     p_softcap: ?*anyopaque = null,
     p_f32_linear: ?*anyopaque = null,
@@ -682,16 +659,6 @@ fn encodeLinear(
     return -2;
 }
 
-fn canUseSharedDecode(e: *const Gemma4EngineImpl, li: usize, slot: usize, n_tokens: i32) bool {
-    const lb = &e.layers[li];
-    const kv = &e.kv_slots[slot].?[li];
-    const hd = lb.head_dim;
-    return (n_tokens <= 16) and
-        (kv.format == .bf16 or kv.format == .q8_gs32) and
-        ((hd == 256 and e.p_tree_flash_shared_hd256 != null) or
-            (hd == 512 and e.p_tree_flash_shared_hd512 != null));
-}
-
 fn encodeLayerKvWrite(
     e: *Gemma4EngineImpl,
     enc: *anyopaque,
@@ -706,128 +673,6 @@ fn encodeLayerKvWrite(
     const kv = &e.kv_slots[slot].?[li];
     const kv_f32_off: usize = @as(usize, @intCast(row_off)) * @as(usize, @intCast(lb.num_kv_heads * lb.head_dim)) * @sizeOf(f32);
     e.kv_psos.encodeWriteOff(enc, ec, kv, e.b_k_f32, kv_f32_off, e.b_v_f32, kv_f32_off, lb.num_kv_heads, lb.head_dim, start_pos, n_tokens);
-}
-
-fn encodeTreeSdpaDispatch(
-    e: *const Gemma4EngineImpl,
-    enc: *anyopaque,
-    kv: *const kv_cache.KvLayer,
-    pso: ?*anyopaque,
-    q_f32_off: usize,
-    part_o_off: usize,
-    part_ml_off: usize,
-    attn_out_off: usize,
-    row_off: usize,
-    is_tree: bool,
-    tp: *const G4TreeSdpaParamsHost,
-    grid: [3]u32,
-    tg: [3]u32,
-) void {
-    var d = shim.Dispatch{ .pso = pso, .grid = grid, .tg = tg };
-    d.setBuf(0, e.b_q_f32, q_f32_off);
-    d.setBuf(1, kv.k_data, 0);
-    d.setBuf(2, kv.k_meta orelse e.b_dummy, 0);
-    d.setBuf(3, kv.v_data, 0);
-    d.setBuf(4, kv.v_meta orelse e.b_dummy, 0);
-    d.setBuf(5, e.b_part_o, part_o_off);
-    d.setBuf(6, e.b_part_ml, part_ml_off);
-    d.setBuf(7, if (is_tree) e.b_tree_masks else e.b_dummy, if (is_tree) row_off * @sizeOf(u32) else 0);
-    d.setBuf(8, if (is_tree) e.b_depths else e.b_dummy, if (is_tree) row_off * @sizeOf(i32) else 0);
-    d.setBytes(9, tp);
-    d.setBuf(10, e.b_attn_out, attn_out_off);
-    shim.dispatch(enc, &d);
-}
-
-fn encodeFlashMerge(
-    e: *const Gemma4EngineImpl,
-    enc: *anyopaque,
-    ec: *shim.EncoderCache,
-    part_o_off: usize,
-    part_ml_off: usize,
-    attn_out_off: usize,
-    hd: i32,
-    use_f16_out: i32,
-    n_splits: i32,
-    n_tokens: i32,
-) void {
-    vc.CmdEncoder.init(enc, ec).runTg(e.p_flash_merge, .{ vc.bo(e.b_part_o, part_o_off), vc.bo(e.b_part_ml, part_ml_off), vc.bo(e.b_attn_out, attn_out_off), e.nh, hd, use_f16_out, n_splits }, .{ @intCast(e.nh), @intCast(n_tokens), 1 }, .{ @intCast(hd), 1, 1 });
-}
-
-const SharedSplitInfo = struct {
-    part_o_off: usize,
-    part_ml_off: usize,
-    q_bf16_off: usize,
-    n_splits: i32,
-};
-
-fn encodeSharedDecodeSplit(
-    e: *const Gemma4EngineImpl,
-    enc: *anyopaque,
-    li: usize,
-    slot: usize,
-    n_tokens: i32,
-    start_pos: i32,
-    row_off: i32,
-    is_tree: bool,
-    use_f16_out: i32,
-) SharedSplitInfo {
-    const lb = &e.layers[li];
-    const kv = &e.kv_slots[slot].?[li];
-    const nh = e.nh;
-    const nkv = lb.num_kv_heads;
-    const hd = lb.head_dim;
-    const ro_u: usize = @intCast(row_off);
-    const q_f32_off: usize = ro_u * @as(usize, @intCast(nh * hd)) * @sizeOf(f32);
-    const q_bf16_off: usize = ro_u * @as(usize, @intCast(nh * hd)) * @sizeOf(u16);
-    const k_beg: i32 = if (lb.is_sliding != 0) @max(0, start_pos - e.sliding_window + 1) else 0;
-    const k_len: i32 = (start_pos + n_tokens) - k_beg;
-    const n_splits: i32 = if (k_len <= 64) 1 else if (k_len <= 256) 4 else if (k_len <= 1024) 8 else 16;
-    const part_o_off: usize = ro_u * @as(usize, @intCast(nh)) * 16 * @as(usize, @intCast(hd)) * @sizeOf(f32);
-    const part_ml_off: usize = ro_u * @as(usize, @intCast(nh)) * 16 * 2 * @sizeOf(f32);
-    const tp = G4TreeSdpaParamsHost{
-        .n_heads = nh,
-        .n_kv_heads = nkv,
-        .head_dim = hd,
-        .kv_cap = kv.kv_cap,
-        .start_pos = start_pos,
-        .is_sliding = lb.is_sliding,
-        .sliding_window = if (lb.is_sliding != 0) e.sliding_window else 0,
-        .L = n_tokens,
-        .kv_fmt = @intFromEnum(kv.format),
-        .attn_scale = 1.0,
-        .n_splits = n_splits,
-        .is_tree = if (is_tree) 1 else 0,
-        .out_is_f16 = use_f16_out,
-    };
-    const gqa: i32 = @divTrunc(nh, nkv);
-    const use_mma_split = (k_len >= 65 and n_tokens >= 2) and
-        ((hd == 256 and e.p_tree_sdpa_mma_hd256 != null) or
-            (hd == 512 and e.p_tree_sdpa_mma_hd512 != null));
-    if (use_mma_split) {
-        const q_blocks: u32 = @intCast(@divTrunc(n_tokens + 7, 8));
-        if (hd == 256) {
-            const sg_per_tg: i32 = @min(gqa, 8);
-            const sg_groups: i32 = @divTrunc(gqa + 7, 8);
-            encodeTreeSdpaDispatch(e, enc, kv, e.p_tree_sdpa_mma_hd256, q_f32_off, part_o_off, part_ml_off, q_bf16_off, ro_u, is_tree, &tp, .{ @intCast(nkv * sg_groups), q_blocks, @intCast(n_splits) }, .{ @intCast(sg_per_tg * 32), 1, 1 });
-        } else {
-            const heads_per_tg: i32 = @min(gqa, 4);
-            const head_groups: i32 = @divTrunc(gqa + 3, 4);
-            encodeTreeSdpaDispatch(e, enc, kv, e.p_tree_sdpa_mma_hd512, q_f32_off, part_o_off, part_ml_off, q_bf16_off, ro_u, is_tree, &tp, .{ @intCast(nkv * head_groups), q_blocks, @intCast(n_splits) }, .{ @intCast(heads_per_tg * 64), 1, 1 });
-        }
-    } else {
-        const total_q: i32 = gqa * n_tokens;
-        const q_per_tg: i32 = if (hd == 256) 16 else 8;
-        const q_groups: u32 = @intCast(@divTrunc(total_q + q_per_tg - 1, q_per_tg));
-        const same_kv = (kv.k_data == kv.v_data) and (kv.format == .bf16 or kv.k_meta == kv.v_meta);
-        const pso = if (hd == 256)
-            e.p_tree_flash_shared_hd256
-        else if (same_kv and e.p_tree_flash_shared_hd512_keqv != null)
-            e.p_tree_flash_shared_hd512_keqv
-        else
-            e.p_tree_flash_shared_hd512;
-        encodeTreeSdpaDispatch(e, enc, kv, pso, q_f32_off, part_o_off, part_ml_off, q_bf16_off, ro_u, is_tree, &tp, .{ @intCast(nkv), q_groups, @intCast(n_splits) }, .{ 256, 1, 1 });
-    }
-    return .{ .part_o_off = part_o_off, .part_ml_off = part_ml_off, .q_bf16_off = q_bf16_off, .n_splits = n_splits };
 }
 
 fn encodeLayerAttnBody(
@@ -890,12 +735,41 @@ fn encodeLayerAttnBody(
         return 0;
     }
 
-    if (canUseSharedDecode(e, li, slot, n_tokens)) {
-        const sp = encodeSharedDecodeSplit(e, enc, li, slot, n_tokens, start_pos, row_off, is_tree, use_f16_out);
-        ec.reset();
-        if (sp.n_splits > 1) {
+    if (e.kv_psos.canUseFastTreeFlash(kv.format, hd, n_tokens) or is_tree) {
+        const use_fast = e.kv_psos.canUseFastTreeFlash(kv.format, hd, n_tokens);
+        const stride_splits: usize = if (use_fast) 16 else kv_cache.FLASH_NSPLIT;
+        const part_o_off: usize = ro_u * @as(usize, @intCast(nh)) * stride_splits * @as(usize, @intCast(hd)) * @sizeOf(f32);
+        const part_ml_off: usize = ro_u * @as(usize, @intCast(nh)) * stride_splits * 2 * @sizeOf(f32);
+        const n_splits = e.kv_psos.encodeTreeFlashSplit(
+            enc,
+            ec,
+            kv,
+            e.b_q_f32,
+            q_f32_off,
+            e.b_part_o,
+            part_o_off,
+            e.b_part_ml,
+            part_ml_off,
+            e.b_attn_out,
+            q_bf16_off,
+            e.b_tree_masks,
+            ro_u * @sizeOf(u32),
+            e.b_depths,
+            ro_u * @sizeOf(i32),
+            e.b_dummy,
+            nh,
+            nkv,
+            hd,
+            start_pos,
+            e.sliding_window,
+            n_tokens,
+            1.0,
+            is_tree,
+            use_f16_out,
+        );
+        if (n_splits > 1) {
             mtl.dmlx_mtl_enc_barrier(enc);
-            encodeFlashMerge(e, enc, ec, sp.part_o_off, sp.part_ml_off, sp.q_bf16_off, hd, use_f16_out, sp.n_splits, n_tokens);
+            e.kv_psos.encodeFlashMerge(enc, ec, e.b_part_o, part_o_off, e.b_part_ml, part_ml_off, e.b_attn_out, q_bf16_off, nh, hd, use_f16_out, n_splits, n_tokens);
         }
         return 0;
     }
@@ -903,29 +777,6 @@ fn encodeLayerAttnBody(
     const fallback_splits: i32 = @intCast(kv_cache.FLASH_NSPLIT);
     const part_o_off: usize = ro_u * @as(usize, @intCast(nh)) * 8 * @as(usize, @intCast(hd)) * @sizeOf(f32);
     const part_ml_off: usize = ro_u * @as(usize, @intCast(nh)) * 8 * 2 * @sizeOf(f32);
-
-    if (is_tree) {
-        const tp = G4TreeSdpaParamsHost{
-            .n_heads = nh,
-            .n_kv_heads = nkv,
-            .head_dim = hd,
-            .kv_cap = kv.kv_cap,
-            .start_pos = start_pos,
-            .is_sliding = lb.is_sliding,
-            .sliding_window = if (lb.is_sliding != 0) e.sliding_window else 0,
-            .L = n_tokens,
-            .kv_fmt = @intFromEnum(kv.format),
-            .attn_scale = 1.0,
-            .n_splits = fallback_splits,
-            .is_tree = 1,
-            .out_is_f16 = use_f16_out,
-        };
-        encodeTreeSdpaDispatch(e, enc, kv, e.p_tree_flash_split, q_f32_off, part_o_off, part_ml_off, q_bf16_off, ro_u, true, &tp, .{ @intCast(nh), @intCast(n_tokens), kv_cache.FLASH_NSPLIT }, .{ 32, 1, 1 });
-        ec.reset();
-        mtl.dmlx_mtl_enc_barrier(enc);
-        encodeFlashMerge(e, enc, ec, part_o_off, part_ml_off, q_bf16_off, hd, use_f16_out, fallback_splits, n_tokens);
-        return 0;
-    }
 
     var sub: i32 = 0;
     while (sub < n_tokens) : (sub += 16) {
@@ -954,7 +805,7 @@ fn encodeLayerAttnBody(
             m_sub,
         );
         mtl.dmlx_mtl_enc_barrier(enc);
-        encodeFlashMerge(e, enc, ec, sp_o_off, sp_ml_off, sa_off, hd, use_f16_out, fallback_splits, m_sub);
+        e.kv_psos.encodeFlashMerge(enc, ec, e.b_part_o, sp_o_off, e.b_part_ml, sp_ml_off, e.b_attn_out, sa_off, nh, hd, use_f16_out, fallback_splits, m_sub);
         if (sub + 16 < n_tokens) mtl.dmlx_mtl_enc_barrier(enc);
     }
     return 0;
@@ -1584,26 +1435,61 @@ fn encodeTransformerLayers(
                     var all_shared = true;
                     for (0..n_dense) |di| {
                         const it = &b.items[dense_idx[di]];
-                        if (!canUseSharedDecode(e, li, it.slot, it.n)) {
+                        const kv = &e.kv_slots[it.slot].?[li];
+                        if (!e.kv_psos.canUseFastTreeFlash(kv.format, hd, it.n)) {
                             all_shared = false;
                             break;
                         }
                     }
                     if (all_shared) {
-                        var sp_arr: [G4_MAX_SLOTS]SharedSplitInfo = undefined;
+                        var sp_splits: [G4_MAX_SLOTS]i32 = @splat(0);
+                        var sp_o_offs: [G4_MAX_SLOTS]usize = @splat(0);
+                        var sp_ml_offs: [G4_MAX_SLOTS]usize = @splat(0);
+                        var sp_q_offs: [G4_MAX_SLOTS]usize = @splat(0);
                         var any_split = false;
                         for (0..n_dense) |di| {
                             const it = &b.items[dense_idx[di]];
-                            sp_arr[di] = encodeSharedDecodeSplit(e, prof.enc.*.?, li, it.slot, it.n, it.pos, it.row_off, it.is_tree, attn_use_f16);
-                            if (sp_arr[di].n_splits > 1) any_split = true;
+                            const kv = &e.kv_slots[it.slot].?[li];
+                            const ro_u: usize = @intCast(it.row_off);
+                            const q_f32_off: usize = ro_u * @as(usize, @intCast(e.nh * hd)) * @sizeOf(f32);
+                            sp_q_offs[di] = ro_u * @as(usize, @intCast(e.nh * hd)) * @sizeOf(u16);
+                            sp_o_offs[di] = ro_u * @as(usize, @intCast(e.nh)) * 16 * @as(usize, @intCast(hd)) * @sizeOf(f32);
+                            sp_ml_offs[di] = ro_u * @as(usize, @intCast(e.nh)) * 16 * 2 * @sizeOf(f32);
+                            sp_splits[di] = e.kv_psos.encodeTreeFlashSplit(
+                                prof.enc.*.?,
+                                ec,
+                                kv,
+                                e.b_q_f32,
+                                q_f32_off,
+                                e.b_part_o,
+                                sp_o_offs[di],
+                                e.b_part_ml,
+                                sp_ml_offs[di],
+                                e.b_attn_out,
+                                sp_q_offs[di],
+                                e.b_tree_masks,
+                                ro_u * @sizeOf(u32),
+                                e.b_depths,
+                                ro_u * @sizeOf(i32),
+                                e.b_dummy,
+                                e.nh,
+                                lb.num_kv_heads,
+                                hd,
+                                it.pos,
+                                e.sliding_window,
+                                it.n,
+                                1.0,
+                                it.is_tree,
+                                attn_use_f16,
+                            );
+                            if (sp_splits[di] > 1) any_split = true;
                         }
-                        ec.reset();
                         if (any_split) {
                             mtl.dmlx_mtl_enc_barrier(prof.enc.*.?);
                             for (0..n_dense) |di| {
                                 const it = &b.items[dense_idx[di]];
-                                if (sp_arr[di].n_splits > 1) {
-                                    encodeFlashMerge(e, prof.enc.*.?, ec, sp_arr[di].part_o_off, sp_arr[di].part_ml_off, sp_arr[di].q_bf16_off, hd, attn_use_f16, sp_arr[di].n_splits, it.n);
+                                if (sp_splits[di] > 1) {
+                                    e.kv_psos.encodeFlashMerge(prof.enc.*.?, ec, e.b_part_o, sp_o_offs[di], e.b_part_ml, sp_ml_offs[di], e.b_attn_out, sp_q_offs[di], e.nh, hd, attn_use_f16, sp_splits[di], it.n);
                                 }
                             }
                         }
@@ -1981,13 +1867,6 @@ pub export fn gemma4_native_create(desc_opt: ?*const Gemma4ModelDesc) callconv(.
         .{ .field = "p_ane_post_norm", .kernel = "g4_ane_combine_post_norm" },
         .{ .field = "p_qk_norm_rope", .kernel = "g4_qk_norm_rope_v_norm" },
         .{ .field = "p_geglu_ew", .kernel = "g4_geglu_ew" },
-        .{ .field = "p_flash_merge", .kernel = "g4_flash_merge" },
-        .{ .field = "p_tree_flash_split", .kernel = "g4_tree_flash_split" },
-        .{ .field = "p_tree_flash_shared_hd256", .kernel = "g4_tree_flash_split_shared_hd256", .required = false },
-        .{ .field = "p_tree_flash_shared_hd512", .kernel = "g4_tree_flash_split_shared_hd512", .required = false },
-        .{ .field = "p_tree_flash_shared_hd512_keqv", .kernel = "g4_tree_flash_split_shared_hd512_keqv", .required = false },
-        .{ .field = "p_tree_sdpa_mma_hd256", .kernel = "g4_tree_sdpa_split_mma_hd256", .required = false },
-        .{ .field = "p_tree_sdpa_mma_hd512", .kernel = "g4_tree_sdpa_split_mma_hd512", .required = false },
         .{ .field = "p_tree_accept_batch", .kernel = "dmlx_tree_accept_batch_gpu" },
         .{ .field = "p_softcap", .kernel = "g4_logit_softcap_f32" },
         .{ .field = "p_f32_linear", .kernel = "g4_f32_linear" },
