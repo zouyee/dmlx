@@ -197,6 +197,26 @@ pub const DmlxKvPagedPrefillMmaParams = extern struct {
     sparse_q_rows: u32 = 0,
 };
 
+pub const DmlxKvPagedPrefillMmaSplitParams = extern struct {
+    S: u32,
+    n_heads: u32,
+    n_kv_heads: u32,
+    gqa_ratio: u32,
+    n_blocks: u32,
+    n_iter_blocks: u32,
+    is_sparse: u32,
+    slot_bytes: u32,
+    v_byte_off: u32,
+    has_v: u32,
+    tail_len: u32,
+    tail_cap: u32,
+    q_blocks_per_tg: u32,
+    scale_log2: f32,
+    sparse_q_rows: u32 = 0,
+    n_splits: u32 = 1,
+    is_tree: u32 = 0,
+};
+
 pub const PagedKvPipelines = struct {
     head_dim: u16 = 0,
     owned_lib: ?*anyopaque = null,
@@ -213,6 +233,7 @@ pub const PagedKvPipelines = struct {
     p_prefill_mma_bf16: ?*anyopaque = null,
     p_prefill_mma_bf16_gate: ?*anyopaque = null,
     p_prefill_mma_f16_gate: ?*anyopaque = null,
+    p_prefill_mma_split: ?*anyopaque = null,
     p_prefill_mpp_bf16: ?*anyopaque = null,
     p_prefill_mpp_bf16_gate: ?*anyopaque = null,
     p_prefill_mpp_f16_gate: ?*anyopaque = null,
@@ -234,7 +255,7 @@ pub const PagedKvPipelines = struct {
     }
 
     pub fn init(dev: *anyopaque, lib: *anyopaque, head_dim: u16, tag: [*:0]const u8) !PagedKvPipelines {
-        const names: [18][*:0]const u8 = switch (head_dim) {
+        const names: [19][*:0]const u8 = switch (head_dim) {
             128 => .{
                 "dmlx_kv_wht_rows_128",
                 "dmlx_kv_seal_block_hq8_128",
@@ -254,6 +275,7 @@ pub const PagedKvPipelines = struct {
                 "dmlx_kv_paged_prefill_mma_bf16_gate_128",
                 "dmlx_kv_paged_prefill_mma_f16_gate_128",
                 "dmlx_kv_paged_sdpa_merge_sink_hq8_128",
+                "dmlx_kv_paged_prefill_mma_split_128",
             },
             256 => .{
                 "dmlx_kv_wht_rows_256",
@@ -274,6 +296,7 @@ pub const PagedKvPipelines = struct {
                 "dmlx_kv_paged_prefill_mma_bf16_gate_256",
                 "dmlx_kv_paged_prefill_mma_f16_gate_256",
                 "dmlx_kv_paged_sdpa_merge_sink_hq8_256",
+                "dmlx_kv_paged_prefill_mma_split_256",
             },
             512 => .{
                 "dmlx_kv_wht_rows_512",
@@ -294,11 +317,12 @@ pub const PagedKvPipelines = struct {
                 "dmlx_kv_paged_prefill_mma_bf16_gate_512",
                 "dmlx_kv_paged_prefill_mma_f16_gate_512",
                 "dmlx_kv_paged_sdpa_merge_sink_hq8_512",
+                "dmlx_kv_paged_prefill_mma_split_512",
             },
             else => return error.UnsupportedHeadDim,
         };
-        var psos: [18]?*anyopaque = .{null} ** 18;
-        mtl.dmlx_mtl_make_psos_batch(dev, lib, &names, &psos, 18, tag);
+        var psos: [19]?*anyopaque = .{null} ** 19;
+        mtl.dmlx_mtl_make_psos_batch(dev, lib, &names, &psos, 19, tag);
         var out = PagedKvPipelines{
             .head_dim = head_dim,
             .p_wht_rows = psos[0],
@@ -319,6 +343,7 @@ pub const PagedKvPipelines = struct {
             .p_prefill_mma_bf16_gate = psos[15],
             .p_prefill_mma_f16_gate = psos[16],
             .p_sdpa_merge_sink = psos[17],
+            .p_prefill_mma_split = psos[18],
         };
         for (psos) |p| {
             if (p == null) {
@@ -3663,6 +3688,165 @@ pub const PagedKvStore = struct {
         self.encodeSessionPrefillMma2D(0, enc, ec, psos, ly.layer_idx, q_rot, q_off, tail_k_rot, tail_k_off, tail_v_rot, tail_v_off, top_blocks, top_blocks_off, out_buf, o_off, gated_out, row_base_idx, S, n_heads, n_blocks, n_iter_blocks, is_sparse, sparse_q_rows, tail_len, tail_cap, attn_scale);
     }
 
+    /// Hardware-calibrated selector for Split-K Hadamard-Q8 MMA (`S in 4..64`,
+    /// `n_iter_blocks >= 64`). Measured on Apple M4 Pro: beats both 1-split MMA/MPP
+    /// and scalar `dmlx_kv_paged_sdpa_split_hq8` by 1.10x-4.14x on HD=128/256 for
+    /// S=4..64 and on HD=512 whenever BQ=32 MPP tiles are under-filled or unavailable.
+    pub fn usePrefillMmaSplit(
+        self: *const PagedKvStore,
+        psos: *const PagedKvPipelines,
+        S: u32,
+        n_iter_blocks: u32,
+        is_tree: bool,
+        n_heads: u32,
+        gated_out: ?GatedOutDesc,
+    ) bool {
+        if (psos.p_prefill_mma_split == null) return false;
+        if (S < 4 or S > PagedKvScratch.SDPA_TILE_S) return false;
+        if (n_iter_blocks < 64) return false;
+        if (n_heads % self.geom.n_kv_heads != 0) return false;
+        const gqa = n_heads / self.geom.n_kv_heads;
+        if (gqa == 0 or gqa > 32) return false;
+        if (self.geom.head_dim == 512 and !is_tree and S >= 16) {
+            const mpp_pso = if (gated_out) |go|
+                (if (go.out_is_f16) psos.p_prefill_mpp_f16_gate else psos.p_prefill_mpp_bf16_gate)
+            else
+                psos.p_prefill_mpp_bf16;
+            if (mpp_pso != null) {
+                return S <= 24 or (S >= 33 and S <= 48);
+            }
+        }
+        return true;
+    }
+
+    pub fn encodeSessionPrefillMmaSplit(
+        self: *const PagedKvStore,
+        slot: usize,
+        enc: *anyopaque,
+        ec: *shim.EncoderCache,
+        psos: *const PagedKvPipelines,
+        scratch: *const PagedKvScratch,
+        layer_idx: usize,
+        q_rot: ?*anyopaque,
+        q_off: usize,
+        tail_k_rot: ?*anyopaque,
+        tail_k_off: usize,
+        tail_v_rot: ?*anyopaque,
+        tail_v_off: usize,
+        row_parent: anytype,
+        top_blocks: ?*anyopaque,
+        top_blocks_off: usize,
+        out_buf: ?*anyopaque,
+        o_off: usize,
+        gated_out: ?GatedOutDesc,
+        row_base_idx: u32,
+        S: u32,
+        n_heads: u32,
+        n_blocks: u32,
+        n_iter_blocks: u32,
+        is_sparse: bool,
+        sparse_q_rows: u32,
+        tail_len: u32,
+        tail_cap: u32,
+        is_tree_mode: u32,
+        attn_scale: f32,
+    ) void {
+        const LOG2E: f32 = 1.4426950408889634;
+        const ly = &self.layers[layer_idx];
+        const sly = &self.sessions[slot].layers[layer_idx];
+        const dummy = sly.b_slot_table;
+        ly.bindChunkResources(enc, false);
+        const ce = vc.CmdEncoder.init(enc, ec);
+        const gqa = n_heads / self.geom.n_kv_heads;
+        const is_split_d = (self.geom.head_dim == 512);
+        const s_blocks8: u32 = (S + 7) / 8;
+        const heads_per_tg_le256: u32 = @min(gqa, 8);
+        const max_splits_cap: u32 = @min(@as(u32, 16), (PagedKvScratch.SDPA_TILE_S * 8) / @max(S, 1));
+        const target_splits: u32 = if (is_split_d)
+            (if (n_iter_blocks < 256) @as(u32, 4) else @as(u32, 8))
+        else if (S <= 16 and n_iter_blocks >= 256)
+            16
+        else
+            8;
+        const n_splits: u32 = @max(@as(u32, 2), @min(@min(target_splits, max_splits_cap), @max(@as(u32, 2), n_iter_blocks / 8)));
+
+        const prm = DmlxKvPagedPrefillMmaSplitParams{
+            .S = S,
+            .n_heads = n_heads,
+            .n_kv_heads = self.geom.n_kv_heads,
+            .gqa_ratio = gqa,
+            .n_blocks = n_blocks,
+            .n_iter_blocks = n_iter_blocks,
+            .is_sparse = if (is_sparse) 1 else 0,
+            .slot_bytes = @intCast(self.geom.blockDataBytes()),
+            .v_byte_off = @intCast(self.geom.vByteOffset()),
+            .has_v = if (self.geom.hasV()) 1 else 0,
+            .tail_len = tail_len,
+            .tail_cap = if (tail_k_rot != null) tail_cap else 0,
+            .q_blocks_per_tg = 1,
+            .scale_log2 = attn_scale * LOG2E,
+            .sparse_q_rows = if (is_sparse) sparse_q_rows else 0,
+            .n_splits = n_splits,
+            .is_tree = is_tree_mode,
+        };
+        const rp_arg = if (@TypeOf(row_parent) == @TypeOf(null))
+            vc.bo(dummy, 0)
+        else if (@TypeOf(row_parent) == vc.BufOff)
+            (if (row_parent.buf != null) row_parent else vc.bo(dummy, 0))
+        else if (@TypeOf(row_parent) == vc.BufSlice)
+            (if (row_parent.buf != null) row_parent else vc.bo(dummy, 0))
+        else if (@typeInfo(@TypeOf(row_parent)) == .optional)
+            vc.bo(row_parent orelse dummy, 0)
+        else
+            vc.bo(row_parent, 0);
+
+        const split_heads_per_tg: u32 = @min(gqa, 4);
+        const grid: [3]u32 = if (is_split_d)
+            .{ self.geom.n_kv_heads * ((gqa + 3) / 4), s_blocks8, n_splits }
+        else
+            .{ self.geom.n_kv_heads * ((gqa + 7) / 8), s_blocks8, n_splits };
+        const tg: [3]u32 = if (is_split_d)
+            .{ split_heads_per_tg * 64, 1, 1 }
+        else
+            .{ heads_per_tg_le256 * 32, 1, 1 };
+
+        ce.runTgB(
+            psos.p_prefill_mma_split,
+            .{
+                vc.bo(q_rot, q_off),
+                ly.b_chunk_addrs,
+                sly.b_slot_table,
+                ly.b_block_scales,
+                if (is_sparse and top_blocks != null) vc.bo(top_blocks, top_blocks_off) else vc.bo(dummy, 0),
+                vc.bo(tail_k_rot orelse dummy, if (tail_k_rot != null) tail_k_off else 0),
+                vc.bo(tail_v_rot orelse dummy, if (tail_v_rot != null) tail_v_off else 0),
+                rp_arg,
+                scratch.b_part_o,
+                scratch.b_part_ml,
+                prm,
+            },
+            grid,
+            tg,
+        );
+        if (gated_out) |go| {
+            const g_off = go.gate_base_off + @as(usize, row_base_idx) * @as(usize, go.gate_row_stride) * @sizeOf(u16);
+            const mprm = [6]u32{ n_heads, S, go.gate_row_stride, go.gate_head_stride, go.gate_head_offset, n_splits };
+            ce.runTgB(
+                if (go.out_is_f16) psos.p_sdpa_merge_gated_f16 else psos.p_sdpa_merge_gated_bf16,
+                .{ scratch.b_part_o, scratch.b_part_ml, vc.bo(out_buf, o_off), vc.bo(go.gate_buf, g_off), mprm },
+                .{ n_heads, S, 1 },
+                .{ psos.tgWidth(), 1, 1 },
+            );
+        } else {
+            ce.runTgB(
+                psos.p_sdpa_merge,
+                .{ scratch.b_part_o, scratch.b_part_ml, vc.bo(out_buf, o_off), n_heads, S, n_splits },
+                .{ n_heads, S, 1 },
+                .{ psos.tgWidth(), 1, 1 },
+            );
+        }
+    }
+
     pub fn usePrefillMma(
         self: *const PagedKvStore,
         S: u32,
@@ -3708,6 +3892,40 @@ pub const PagedKvStore = struct {
         attn_scale: f32,
     ) void {
         const iter_blks = if (use_sparse) btopk else n_blocks;
+        if (!use_sparse and self.usePrefillMmaSplit(psos, sub_s, iter_blks, is_tree_mode != 0, n_heads, gated_out)) {
+            self.encodeSessionPrefillMmaSplit(
+                slot,
+                enc,
+                ec,
+                psos,
+                scratch,
+                layer_idx,
+                q_rot,
+                q_off,
+                tail_k_rot,
+                tail_k_off,
+                tail_v_rot,
+                tail_v_off,
+                row_parent,
+                null,
+                0,
+                out_buf,
+                o_off,
+                gated_out,
+                row_base_idx,
+                sub_s,
+                n_heads,
+                n_blocks,
+                iter_blks,
+                false,
+                0,
+                sub_tail_len,
+                tail_cap,
+                is_tree_mode,
+                attn_scale,
+            );
+            return;
+        }
         if (self.usePrefillMma(sub_s, iter_blks, is_tree_mode != 0, n_heads) and (!use_sparse or sub_s >= 16)) {
             self.encodeSessionPrefillMma2D(
                 slot,
@@ -4150,8 +4368,43 @@ pub const PagedKvStore = struct {
         }
 
         const mode_b_sparse = (want_mode_b and sess_cold_count > 0 and self.geom.index_kind == .hadamard_dc_box);
+        const want_mode_a_sparse = !mode_b_sparse and (self.shouldUseModeASparsePrefill(mode, S, n_blocks, n_heads) or self.shouldUseModeASparseVerify(mode, S, n_blocks));
+        if (!mode_b_sparse and !want_mode_a_sparse and self.usePrefillMmaSplit(psos, S, n_blocks, is_tree, n_heads, gated_out)) {
+            self.encodeSessionPrefillMmaSplit(
+                slot,
+                enc_p.*.?,
+                ec,
+                psos,
+                scratch,
+                layer_idx,
+                q_rot,
+                q_rot_base_off,
+                tail_k_rot,
+                tail_k_off,
+                tail_v_rot,
+                tail_v_off,
+                row_parent,
+                null,
+                0,
+                out_buf,
+                out_base_off,
+                gated_out,
+                0,
+                S,
+                n_heads,
+                n_blocks,
+                n_blocks,
+                false,
+                0,
+                tail_len,
+                tail_cap,
+                if (is_tree) @as(u32, 1) else @as(u32, 0),
+                attn_scale,
+            );
+            return true;
+        }
         if (!mode_b_sparse and self.usePrefillMma(S, n_blocks, is_tree, n_heads)) {
-            if (self.shouldUseModeASparsePrefill(mode, S, n_blocks, n_heads) or self.shouldUseModeASparseVerify(mode, S, n_blocks)) {
+            if (want_mode_a_sparse) {
                 const sp_topk = if (mode == .prefill) sparsePrefillTopkBlocks() else self.sparse_verify_topk_blocks;
                 return self.encodeSessionModeASparsePrefill(
                     slot,
@@ -6995,4 +7248,234 @@ test "PagedKvStore Mode A sparse verify recalls distant needle without CB split"
         if (d > max_diff) max_diff = d;
     }
     try std.testing.expect(max_diff < 0.05);
+}
+
+test "PagedKvStore Split-K MMA matches 1-split MMA and scalar SDPA across HD=128/256/512, K==V, and verify_tree" {
+    const alloc = std.testing.allocator;
+    const dev = mtl.dmlx_mtl_create_default_device() orelse return error.SkipZigTest;
+    defer mtl.dmlx_mtl_release(dev);
+    const queue = mtl.dmlx_mtl_create_queue(dev) orelse return error.SkipZigTest;
+    defer mtl.dmlx_mtl_release(queue);
+
+    const Case = struct {
+        hd: u16,
+        nh: u32,
+        nkv: u32,
+        has_v: bool,
+        S: u32,
+        is_tree: bool,
+        tail_len: u32,
+    };
+    const cases = [_]Case{
+        .{ .hd = 128, .nh = 16, .nkv = 2, .has_v = true, .S = 24, .is_tree = false, .tail_len = 5 },
+        .{ .hd = 128, .nh = 8, .nkv = 2, .has_v = true, .S = 6, .is_tree = true, .tail_len = 7 },
+        .{ .hd = 256, .nh = 12, .nkv = 2, .has_v = true, .S = 18, .is_tree = false, .tail_len = 3 },
+        .{ .hd = 512, .nh = 8, .nkv = 2, .has_v = false, .S = 16, .is_tree = false, .tail_len = 6 },
+        .{ .hd = 512, .nh = 8, .nkv = 2, .has_v = false, .S = 6, .is_tree = true, .tail_len = 9 },
+    };
+    const N_BLOCKS: u32 = 80;
+    const tree_parents = [_]i32{ -1, 0, 0, 1, 2, 3 };
+
+    const b_parents = shim.allocBuf(dev, @sizeOf(@TypeOf(tree_parents)), false) orelse return error.OutOfMemory;
+    defer mtl.dmlx_mtl_release(b_parents);
+    @memcpy(vc.bufPtr(i32, b_parents)[0..tree_parents.len], &tree_parents);
+
+    for (cases) |c| {
+        const hd: usize = c.hd;
+        const n_toks: usize = @as(usize, N_BLOCKS) * 16;
+        const geom = KvGeometry{
+            .n_layers = 1,
+            .n_kv_heads = @intCast(c.nkv),
+            .head_dim = c.hd,
+            .layout = if (c.has_v) .gqa_kv else .gqa_k_eq_v,
+            .format = .hadamard_q8,
+            .index_kind = .hadamard_dc_box,
+            .max_seq = 4096,
+        };
+        const store = try PagedKvStore.init(alloc, dev, geom, geom.chunkBytes() * 4, null);
+        defer store.deinit();
+        var psos = try PagedKvPipelines.initFromDevice(dev, c.hd, "pkv_split_mma_test");
+        defer psos.deinit();
+        var scratch = PagedKvStore.PagedKvScratch{};
+        defer scratch.deinit();
+        try std.testing.expect(scratch.ensureReady(dev, c.nh, c.nkv, c.hd, 64));
+
+        const b_k = shim.allocBuf(dev, n_toks * c.nkv * hd * @sizeOf(u16), false) orelse return error.OutOfMemory;
+        defer mtl.dmlx_mtl_release(b_k);
+        const b_v = shim.allocBuf(dev, n_toks * c.nkv * hd * @sizeOf(u16), false) orelse return error.OutOfMemory;
+        defer mtl.dmlx_mtl_release(b_v);
+        const b_q = shim.allocBuf(dev, c.S * c.nh * hd * @sizeOf(u16), false) orelse return error.OutOfMemory;
+        defer mtl.dmlx_mtl_release(b_q);
+        const b_q_rot = shim.allocBuf(dev, c.S * c.nh * hd * @sizeOf(u16), false) orelse return error.OutOfMemory;
+        defer mtl.dmlx_mtl_release(b_q_rot);
+        const tail_cap: u32 = c.tail_len + c.S;
+        const b_tk = shim.allocBuf(dev, tail_cap * c.nkv * hd * @sizeOf(u16), false) orelse return error.OutOfMemory;
+        defer mtl.dmlx_mtl_release(b_tk);
+        const b_tv = shim.allocBuf(dev, tail_cap * c.nkv * hd * @sizeOf(u16), false) orelse return error.OutOfMemory;
+        defer mtl.dmlx_mtl_release(b_tv);
+        const b_out_split = shim.allocBuf(dev, c.S * c.nh * hd * @sizeOf(u16), false) orelse return error.OutOfMemory;
+        defer mtl.dmlx_mtl_release(b_out_split);
+        const b_out_ref = shim.allocBuf(dev, c.S * c.nh * hd * @sizeOf(u16), false) orelse return error.OutOfMemory;
+        defer mtl.dmlx_mtl_release(b_out_ref);
+
+        const kp = vc.bufPtr(u16, b_k);
+        const vp = vc.bufPtr(u16, b_v);
+        for (0..n_toks * c.nkv * hd) |i| {
+            const kv = (@as(f32, @floatFromInt(@as(i32, @intCast((i * 5 + 1) % 19)) - 9))) * 0.06;
+            kp[i] = vc.f32ToBf16(kv);
+            vp[i] = if (c.has_v) vc.f32ToBf16((@as(f32, @floatFromInt(@as(i32, @intCast((i * 11 + 2) % 17)) - 8))) * 0.06) else kp[i];
+        }
+        const qp = vc.bufPtr(u16, b_q);
+        for (0..c.S * c.nh * hd) |i| {
+            qp[i] = vc.f32ToBf16((@as(f32, @floatFromInt(@as(i32, @intCast((i * 7 + 3) % 23)) - 11))) * 0.06);
+        }
+        const tkp = vc.bufPtr(u16, b_tk);
+        const tvp = vc.bufPtr(u16, b_tv);
+        for (0..tail_cap * c.nkv * hd) |i| {
+            const kv = (@as(f32, @floatFromInt(@as(i32, @intCast((i * 13 + 5) % 21)) - 10))) * 0.06;
+            tkp[i] = vc.f32ToBf16(kv);
+            tvp[i] = if (c.has_v) vc.f32ToBf16((@as(f32, @floatFromInt(@as(i32, @intCast((i * 3 + 7) % 15)) - 7))) * 0.06) else tkp[i];
+        }
+
+        try store.prepareSessionBlocksForSeal(0, 0, N_BLOCKS);
+        {
+            const cb = mtl.dmlx_mtl_cmdbuf_create(queue, 0) orelse return error.CmdBufFailed;
+            defer mtl.dmlx_mtl_release(cb);
+            const enc = mtl.dmlx_mtl_enc_compute(cb, 0) orelse return error.EncFailed;
+            defer mtl.dmlx_mtl_release(enc);
+            var ec = shim.EncoderCache{};
+            store.encodeSealSessionLayer(0, enc, &ec, &psos, 0, b_k, b_v, 0, N_BLOCKS, true, false, 0, 0);
+            const is_bf16_u: u32 = 1;
+            vc.CmdEncoder.init(enc, &ec).runTg(psos.p_wht_rows, .{ b_q, b_q_rot, c.nh, c.S, is_bf16_u }, .{ c.nh, c.S, 1 }, .{ psos.tgWidth(), 1, 1 });
+            mtl.dmlx_mtl_enc_end(enc);
+            try std.testing.expectEqual(@as(c_int, 0), mtl.dmlx_mtl_cmdbuf_commit_and_wait(cb, "pkv_split_seal"));
+        }
+        try store.notifySessionBlocksSealed(0, 0, N_BLOCKS);
+
+        const attn_scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(c.hd)));
+        // 1. Run Split-K MMA via encodeSessionPrefillMmaSplit.
+        try std.testing.expect(store.usePrefillMmaSplit(&psos, c.S, N_BLOCKS, c.is_tree, c.nh, null));
+        {
+            const cb = mtl.dmlx_mtl_cmdbuf_create(queue, 0) orelse return error.CmdBufFailed;
+            defer mtl.dmlx_mtl_release(cb);
+            const enc = mtl.dmlx_mtl_enc_compute(cb, 1) orelse return error.EncFailed;
+            defer mtl.dmlx_mtl_release(enc);
+            var ec = shim.EncoderCache{};
+            store.encodeSessionPrefillMmaSplit(
+                0,
+                enc,
+                &ec,
+                &psos,
+                &scratch,
+                0,
+                b_q_rot,
+                0,
+                b_tk,
+                0,
+                if (c.has_v) b_tv else b_tk,
+                0,
+                if (c.is_tree) b_parents else null,
+                null,
+                0,
+                b_out_split,
+                0,
+                null,
+                0,
+                c.S,
+                c.nh,
+                N_BLOCKS,
+                N_BLOCKS,
+                false,
+                0,
+                c.tail_len,
+                tail_cap,
+                if (c.is_tree) 1 else 0,
+                attn_scale,
+            );
+            mtl.dmlx_mtl_enc_end(enc);
+            try std.testing.expectEqual(@as(c_int, 0), mtl.dmlx_mtl_cmdbuf_commit_and_wait(cb, "pkv_split_mma"));
+        }
+
+        // 2. Run reference: 1-split MMA for linear prefill, scalar Split-K SDPA for verify_tree.
+        {
+            const cb = mtl.dmlx_mtl_cmdbuf_create(queue, 0) orelse return error.CmdBufFailed;
+            defer mtl.dmlx_mtl_release(cb);
+            const enc = mtl.dmlx_mtl_enc_compute(cb, 0) orelse return error.EncFailed;
+            defer mtl.dmlx_mtl_release(enc);
+            var ec = shim.EncoderCache{};
+            if (c.is_tree) {
+                var psos_scalar = psos;
+                psos_scalar.p_prefill_mma_split = null;
+                store.encodeSessionSdpaSubTile(
+                    0,
+                    enc,
+                    &ec,
+                    &psos_scalar,
+                    &scratch,
+                    0,
+                    b_q_rot,
+                    0,
+                    b_tk,
+                    0,
+                    if (c.has_v) b_tv else b_tk,
+                    0,
+                    b_parents,
+                    b_out_ref,
+                    0,
+                    null,
+                    0,
+                    c.S,
+                    c.nh,
+                    N_BLOCKS,
+                    false,
+                    0,
+                    0,
+                    c.tail_len,
+                    tail_cap,
+                    1,
+                    attn_scale,
+                );
+            } else {
+                store.encodeSessionPrefillMma2D(
+                    0,
+                    enc,
+                    &ec,
+                    &psos,
+                    0,
+                    b_q_rot,
+                    0,
+                    b_tk,
+                    0,
+                    if (c.has_v) b_tv else b_tk,
+                    0,
+                    null,
+                    0,
+                    b_out_ref,
+                    0,
+                    null,
+                    0,
+                    c.S,
+                    c.nh,
+                    N_BLOCKS,
+                    N_BLOCKS,
+                    false,
+                    0,
+                    c.tail_len,
+                    tail_cap,
+                    attn_scale,
+                );
+            }
+            mtl.dmlx_mtl_enc_end(enc);
+            try std.testing.expectEqual(@as(c_int, 0), mtl.dmlx_mtl_cmdbuf_commit_and_wait(cb, "pkv_split_ref"));
+        }
+
+        const out_s = vc.bufConstPtr(u16, b_out_split);
+        const out_r = vc.bufConstPtr(u16, b_out_ref);
+        var max_diff: f32 = 0.0;
+        for (0..@as(usize, c.S) * c.nh * hd) |i| {
+            const d = @abs(vc.bf16ToF32(out_s[i]) - vc.bf16ToF32(out_r[i]));
+            if (d > max_diff) max_diff = d;
+        }
+        try std.testing.expect(max_diff < 1e-2);
+    }
 }

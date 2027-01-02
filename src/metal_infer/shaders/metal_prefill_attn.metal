@@ -144,7 +144,7 @@ kernel void dmlx_prefill_causal_sdpa_mma_tpl(
                 ? dmlx_prefill_load_kv4<HD, KV_IS_Q8>(k_slab, pk_slab, k_meta, pk_meta, hk, jp, c4, is_ring, p)
                 : bfloat4(bfloat(0.0f));
             *((threadgroup bfloat4 *)(ks + r * LDK + c4)) = kv4;
-            if (!SPLIT_D) {
+            if (!SPLIT_D && p.k_eq_v == 0u) {
                 const bfloat4 vv4 = (jp < jend)
                     ? dmlx_prefill_load_kv4<HD, KV_IS_Q8>(v_slab, pv_slab, v_meta, pv_meta, hk, jp, c4, is_ring, p)
                     : bfloat4(bfloat(0.0f));
@@ -201,7 +201,7 @@ kernel void dmlx_prefill_causal_sdpa_mma_tpl(
             threadgroup_barrier(mem_flags::mem_threadgroup);
         }
 
-        const threadgroup bfloat *v_stage = SPLIT_D ? ks : vs;
+        const threadgroup bfloat *v_stage = (SPLIT_D || p.k_eq_v != 0u) ? ks : vs;
         dmlx_mma_pv_8x8<KT, DF, LDK>(pb, v_stage + d_off, of);
         if (j0 + BK < jend) threadgroup_barrier(mem_flags::mem_threadgroup);
     }
