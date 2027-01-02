@@ -120,6 +120,7 @@ pub const LrfuExpertCache = struct {
     aligned_len: usize,
     decay_factor: f64,
     ln_decay: f64,
+    active_sweep_age: u64,
     floor_slots: usize,
     step_counter: u64 = 0,
     hits: u64 = 0,
@@ -127,6 +128,10 @@ pub const LrfuExpertCache = struct {
     evictions: u64 = 0,
     trimmed_bytes: u64 = 0,
     prefetches: u64 = 0,
+    resident_map: ?[]u32 = null,
+    resident_experts_per_layer: usize = 0,
+
+    pub const RESIDENT_NONE: u32 = 0xFFFF_FFFF;
 
     pub fn init(allocator: std.mem.Allocator, n_slots: usize, expert_size: usize) !LrfuExpertCache {
         return initWithConfig(allocator, .{
@@ -178,6 +183,10 @@ pub const LrfuExpertCache = struct {
         else
             1.0;
         const ln_decay: f64 = if (decay_factor < 1.0) @log(decay_factor) else 0.0;
+        const active_sweep_age: u64 = if (cfg.half_life_steps > 0.0 and std.math.isFinite(cfg.half_life_steps))
+            @max(@as(u64, 64), @as(u64, @intFromFloat(cfg.half_life_steps / 4.0)))
+        else
+            64;
 
         return .{
             .allocator = allocator,
@@ -192,11 +201,14 @@ pub const LrfuExpertCache = struct {
             .aligned_len = aligned_len,
             .decay_factor = decay_factor,
             .ln_decay = ln_decay,
+            .active_sweep_age = active_sweep_age,
             .floor_slots = @min(cfg.floor_slots, n_slots),
         };
     }
 
     pub fn deinit(self: *LrfuExpertCache) void {
+        self.resident_map = null;
+        self.resident_experts_per_layer = 0;
         self.allocator.free(self.unpinned_heap);
         self.allocator.free(self.free_stack);
         self.map.deinit();
@@ -293,6 +305,7 @@ pub const LrfuExpertCache = struct {
             const slot = &self.slots[slot_idx];
 
             if (slot.key) |old_key| {
+                self.setResident(old_key, RESIDENT_NONE);
                 _ = self.map.remove(old_key);
                 slot.key = null;
                 slot.ready = false;
@@ -332,6 +345,59 @@ pub const LrfuExpertCache = struct {
         return plan;
     }
 
+    /// Attach a persistent GPU-shared `[num_layers * experts_per_layer]u32` slot mirror
+    /// kept in lockstep with `slot.ready` transitions for zero-replay speculative execution.
+    pub fn attachResidentMap(self: *LrfuExpertCache, map_buf: []u32, experts_per_layer: usize) void {
+        self.resident_map = map_buf;
+        self.resident_experts_per_layer = experts_per_layer;
+        @memset(map_buf, RESIDENT_NONE);
+        for (self.slots, 0..) |slot, idx| {
+            if (slot.ready) {
+                if (slot.key) |k| self.setResident(k, @intCast(idx));
+            }
+        }
+    }
+
+    pub fn detachResidentMap(self: *LrfuExpertCache) void {
+        self.resident_map = null;
+        self.resident_experts_per_layer = 0;
+    }
+
+    inline fn setResident(self: *LrfuExpertCache, key: ExpertKey, val: u32) void {
+        const rm = self.resident_map orelse return;
+        if (key.expert_id >= self.resident_experts_per_layer) return;
+        const pos = @as(usize, key.layer_idx) * self.resident_experts_per_layer + key.expert_id;
+        if (pos < rm.len) rm[pos] = val;
+    }
+
+    /// Record LRFU hit statistics for a layer that executed completely on GPU via the
+    /// speculative resident fast path (zero misses, zero pinning needed).
+    pub fn recordSpeculativeHits(self: *LrfuExpertCache, layer_idx: usize, trace_counts: []const u8) void {
+        self.step_counter += 1;
+        const step = self.step_counter;
+        for (trace_counts, 0..) |raw_cnt, eid| {
+            if (raw_cnt == 0) continue;
+            const key = ExpertKey{ .layer_idx = @intCast(layer_idx), .expert_id = @intCast(eid) };
+            const slot_idx = self.map.get(key) orelse continue;
+            const slot = &self.slots[slot_idx];
+            if (!slot.ready) continue;
+            const tok_cnt: u32 = raw_cnt;
+            const hit_gain: f64 = if (tok_cnt <= 1) 1.0 else 1.0 + @log2(@as(f64, @floatFromInt(tok_cnt)));
+            slot.score = decayedScoreLn(slot.score, step - slot.last_step, self.ln_decay) + hit_gain;
+            slot.last_step = step;
+            slot.rank_key = computeRankKey(slot.score, step, self.ln_decay);
+            const hpos = slot.heap_pos;
+            if (hpos != NOT_IN_HEAP) {
+                if (hpos > 0 and self.heapLess(slot_idx, self.unpinned_heap[(hpos - 1) >> 1])) {
+                    self.heapSiftUp(hpos);
+                } else {
+                    self.heapSiftDown(hpos);
+                }
+            }
+            self.hits += 1;
+        }
+    }
+
     /// Mark all missing slots in `plan` as ready after async `pread` completes.
     /// If `ok` is false, remove failed entries so subsequent layers do not see corrupt data.
     pub fn completeMissing(self: *LrfuExpertCache, plan: *const LayerIoPlan, ok: bool) void {
@@ -341,8 +407,12 @@ pub const LrfuExpertCache = struct {
             if (ok) {
                 slot.ready = true;
                 slot.resident_pages = true;
+                if (slot.key) |k| self.setResident(k, @intCast(slot_idx));
             } else {
-                if (slot.key) |k| _ = self.map.remove(k);
+                if (slot.key) |k| {
+                    self.setResident(k, RESIDENT_NONE);
+                    _ = self.map.remove(k);
+                }
                 slot.key = null;
                 slot.ready = false;
                 slot.score = 0.0;
@@ -413,6 +483,7 @@ pub const LrfuExpertCache = struct {
             const slot = &self.slots[cand.idx];
             const was_occupied = (slot.key != null);
             if (slot.key) |k| {
+                self.setResident(k, RESIDENT_NONE);
                 self.heapRemove(cand.idx);
                 _ = self.map.remove(k);
                 slot.key = null;
@@ -491,7 +562,7 @@ pub const LrfuExpertCache = struct {
                     // Stale slots from earlier turns/requests remain unconditionally evictable so
                     // roomy caches (10-12 GiB) keep full async prefetch coverage without demand stalls.
                     const victim_age = step -| top_slot.last_step;
-                    if (victim_age <= 64) {
+                    if (victim_age <= self.active_sweep_age) {
                         const ln_victim = top_slot.rank_key + @as(f64, @floatFromInt(step)) * self.ln_decay;
                         const max_evict_ln: f64 = if (p_cnt <= 1)
                             ln_065
@@ -506,6 +577,7 @@ pub const LrfuExpertCache = struct {
             const victim = self.popVictimSlot() orelse break;
             const slot = &self.slots[victim];
             if (slot.key) |old_k| {
+                self.setResident(old_k, RESIDENT_NONE);
                 _ = self.map.remove(old_k);
                 slot.ready = false;
                 self.evictions += 1;
@@ -537,26 +609,33 @@ pub const LrfuExpertCache = struct {
         return self.planPrefetchBounded(layer_idx, predicted_ids, MAX_ACTIVE_EXPERTS);
     }
 
+    pub fn completeSinglePrefetch(self: *LrfuExpertCache, slot_idx: usize, ok: bool) void {
+        const slot = &self.slots[slot_idx];
+        if (!slot.pinned) return;
+        if (ok) {
+            slot.ready = true;
+            slot.resident_pages = true;
+            if (slot.key) |k| self.setResident(k, @intCast(slot_idx));
+            self.prefetches += 1;
+            slot.pinned = false;
+            self.heapPush(slot_idx);
+        } else {
+            if (slot.key) |k| {
+                self.setResident(k, RESIDENT_NONE);
+                _ = self.map.remove(k);
+            }
+            slot.key = null;
+            slot.ready = false;
+            slot.score = 0.0;
+            slot.rank_key = -std.math.inf(f64);
+            slot.pinned = false;
+            self.pushFree(slot_idx);
+        }
+    }
+
     pub fn completePrefetch(self: *LrfuExpertCache, plan: *const PrefetchPlan, ok: bool) void {
         for (0..plan.count) |i| {
-            const slot_idx = plan.slots[i];
-            const slot = &self.slots[slot_idx];
-            if (!slot.pinned) continue;
-            if (ok) {
-                slot.ready = true;
-                slot.resident_pages = true;
-                self.prefetches += 1;
-                slot.pinned = false;
-                self.heapPush(slot_idx);
-            } else {
-                if (slot.key) |k| _ = self.map.remove(k);
-                slot.key = null;
-                slot.ready = false;
-                slot.score = 0.0;
-                slot.rank_key = -std.math.inf(f64);
-                slot.pinned = false;
-                self.pushFree(slot_idx);
-            }
+            self.completeSinglePrefetch(plan.slots[i], ok);
         }
     }
 
@@ -885,6 +964,67 @@ test "LrfuExpertCache frequency-weighted scan resistance retains core working se
             try std.testing.expect(p.resident_count >= 10);
             cache.completeMissing(&p, true);
             cache.unpinPlan(&p);
+        }
+    }
+}
+
+test "LrfuExpertCache resident_map stays in lockstep across miss, eviction, prefetch, trim, and speculative hits" {
+    const alloc = std.testing.allocator;
+    var cache = try LrfuExpertCache.initWithConfig(alloc, .{
+        .n_slots = 4,
+        .expert_size = 16384,
+        .floor_slots = 2,
+    });
+    defer cache.deinit();
+
+    var rmap = [_]u32{0} ** (2 * 8);
+    cache.attachResidentMap(&rmap, 8);
+    defer cache.detachResidentMap();
+    for (rmap) |v| try std.testing.expectEqual(LrfuExpertCache.RESIDENT_NONE, v);
+
+    // Load 3 experts into layer 0 -> resident_map reflects slot indices only after completeMissing.
+    var p0 = try cache.partitionAndPin(0, &.{ 1, 3, 5 });
+    try std.testing.expectEqual(LrfuExpertCache.RESIDENT_NONE, rmap[1]);
+    cache.completeMissing(&p0, true);
+    cache.unpinPlan(&p0);
+    try std.testing.expectEqual(@as(u32, @intCast(p0.slot_for_expert[0])), rmap[1]);
+    try std.testing.expectEqual(@as(u32, @intCast(p0.slot_for_expert[1])), rmap[3]);
+    try std.testing.expectEqual(@as(u32, @intCast(p0.slot_for_expert[2])), rmap[5]);
+
+    // Prefetch layer 1 expert 2 -> resident_map[8 + 2] set on ok.
+    const pf = cache.planPrefetchBounded(1, &.{2}, 1);
+    try std.testing.expectEqual(@as(usize, 1), pf.count);
+    try std.testing.expectEqual(LrfuExpertCache.RESIDENT_NONE, rmap[8 + 2]);
+    cache.completeSinglePrefetch(pf.slots[0], true);
+    try std.testing.expectEqual(@as(u32, @intCast(pf.slots[0])), rmap[8 + 2]);
+
+    // Speculative hit accounting boosts layer 0 experts 1 & 3 so eviction targets colder slots.
+    var trace = [_]u8{0} ** 8;
+    trace[1] = 4;
+    trace[3] = 4;
+    const hits_before = cache.hits;
+    cache.recordSpeculativeHits(0, &trace);
+    try std.testing.expectEqual(hits_before + 2, cache.hits);
+
+    // Trigger eviction by loading layer 1 expert 7 -> evicted slot's old key cleared in rmap.
+    var p1 = try cache.partitionAndPin(1, &.{7});
+    cache.completeMissing(&p1, true);
+    cache.unpinPlan(&p1);
+    try std.testing.expectEqual(@as(u32, @intCast(p1.slot_for_expert[0])), rmap[8 + 7]);
+
+    for (0..2) |li| {
+        for (0..8) |eid| {
+            const expected: u32 = if (cache.expertSlotIfReady(li, @intCast(eid))) |s| @intCast(s) else LrfuExpertCache.RESIDENT_NONE;
+            try std.testing.expectEqual(expected, rmap[li * 8 + eid]);
+        }
+    }
+
+    // Trim down to floor_slots=2 and re-verify exact lockstep.
+    _ = cache.trimToFloor();
+    for (0..2) |li| {
+        for (0..8) |eid| {
+            const expected: u32 = if (cache.expertSlotIfReady(li, @intCast(eid))) |s| @intCast(s) else LrfuExpertCache.RESIDENT_NONE;
+            try std.testing.expectEqual(expected, rmap[li * 8 + eid]);
         }
     }
 }

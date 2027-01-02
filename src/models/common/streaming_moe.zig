@@ -53,12 +53,20 @@ pub const StreamingMoeConfig = struct {
 
 const IoGroupKind = enum { active, prefetch };
 
+const PfJobState = struct {
+    const queued: u8 = 0;
+    const running: u8 = 1;
+    const done_ok: u8 = 2;
+    const done_err: u8 = 3;
+};
+
 const IoJob = struct {
     fd: std.c.fd_t,
     file_offset: u64,
     dst: [*]u8,
     len: usize,
     group: IoGroupKind,
+    state: ?*std.atomic.Value(u8) = null,
 };
 
 const MAX_QUEUED_JOBS: usize = 512;
@@ -593,6 +601,7 @@ pub const ExpertIoPool = struct {
     active_failed: bool = false,
     prefetch_pending: usize = 0,
     prefetch_failed: bool = false,
+    pf_states: [MAX_ACTIVE_EXPERTS]std.atomic.Value(u8) = [_]std.atomic.Value(u8){std.atomic.Value(u8).init(PfJobState.done_err)} ** MAX_ACTIVE_EXPERTS,
 
     pub fn init(allocator: std.mem.Allocator, n_threads_req: usize) !*ExpertIoPool {
         const self = try allocator.create(ExpertIoPool);
@@ -666,6 +675,26 @@ pub const ExpertIoPool = struct {
         _ = pthread.pthread_cond_signal(&self.work_cv);
     }
 
+    /// Drop all unstarted queued prefetch jobs immediately so active-layer misses
+    /// never wait behind low-priority speculative prefetches; already-running `pread`
+    /// syscalls finish normally and report their status via `job.state`.
+    pub fn cancelQueuedPrefetch(self: *ExpertIoPool) usize {
+        _ = pthread.pthread_mutex_lock(&self.mu);
+        defer _ = pthread.pthread_mutex_unlock(&self.mu);
+        const cancelled = self.prefetch_count;
+        while (self.prefetch_count > 0) {
+            const j = self.prefetch_ring[self.prefetch_head];
+            self.prefetch_head = (self.prefetch_head + 1) % MAX_QUEUED_JOBS;
+            self.prefetch_count -= 1;
+            self.prefetch_pending -= 1;
+            if (j.state) |st| st.store(PfJobState.done_err, .release);
+        }
+        if (cancelled > 0 and self.prefetch_pending == 0) {
+            _ = pthread.pthread_cond_broadcast(&self.done_cv);
+        }
+        return cancelled;
+    }
+
     pub fn waitGroup(self: *ExpertIoPool, group: IoGroupKind) bool {
         _ = pthread.pthread_mutex_lock(&self.mu);
         defer _ = pthread.pthread_mutex_unlock(&self.mu);
@@ -712,6 +741,7 @@ pub const ExpertIoPool = struct {
                 const j = self.prefetch_ring[self.prefetch_head];
                 self.prefetch_head = (self.prefetch_head + 1) % MAX_QUEUED_JOBS;
                 self.prefetch_count -= 1;
+                if (j.state) |st| st.store(PfJobState.running, .release);
                 break :blk_pf j;
             };
             _ = pthread.pthread_mutex_unlock(&self.mu);
@@ -720,6 +750,9 @@ pub const ExpertIoPool = struct {
                 sf.preadFullFd(job.fd, job.dst[0..job.len], job.file_offset) catch break :blk false;
                 break :blk true;
             };
+            if (job.state) |st| {
+                st.store(if (ok) PfJobState.done_ok else PfJobState.done_err, .release);
+            }
 
             _ = pthread.pthread_mutex_lock(&self.mu);
             switch (job.group) {
@@ -930,12 +963,29 @@ pub const StreamingMoeExecutor = struct {
     /// Complete any in-flight background prefetch before mutating cache pins for the
     /// next layer so `LrfuExpertCache` sees freshly prefetched experts as resident hits.
     pub fn drainPrefetch(self: *StreamingMoeExecutor) void {
+        self.reapPrefetchInternal(false);
+    }
+
+    /// Cancel all unstarted queued prefetch jobs, wait only for the `<= n_threads`
+    /// already in-flight `pread` syscalls, commit completed slots as resident hits,
+    /// and roll back cancelled/failed slots immediately.
+    pub fn reapPrefetchCancelQueued(self: *StreamingMoeExecutor) void {
+        self.reapPrefetchInternal(true);
+    }
+
+    fn reapPrefetchInternal(self: *StreamingMoeExecutor, cancel_queued: bool) void {
         if (self.pending_prefetch) |*pf| {
-            const ok = self.io_pool.waitGroup(.prefetch);
-            self.cache.completePrefetch(pf, ok);
-            if (ok) {
-                self.bytes_read_ssd += @as(u64, pf.count) * @as(u64, self.cache.expert_size);
+            if (cancel_queued) {
+                _ = self.io_pool.cancelQueuedPrefetch();
             }
+            _ = self.io_pool.waitGroup(.prefetch);
+            var completed_ok: u64 = 0;
+            for (0..pf.count) |i| {
+                const job_ok = (self.io_pool.pf_states[i].load(.acquire) == PfJobState.done_ok);
+                self.cache.completeSinglePrefetch(pf.slots[i], job_ok);
+                if (job_ok) completed_ok += 1;
+            }
+            self.bytes_read_ssd += completed_ok * @as(u64, self.cache.expert_size);
             self.pending_prefetch = null;
         }
     }
@@ -943,7 +993,7 @@ pub const StreamingMoeExecutor = struct {
     /// Start layer execution: partitions active experts into immediately available
     /// resident hits and asynchronous `F_NOCACHE` SSD `pread` misses.
     pub fn beginLayer(self: *StreamingMoeExecutor, layer_idx: usize, expert_ids: []const u32) !ActiveLayerHandle {
-        return self.beginLayerWeighted(layer_idx, expert_ids, null);
+        return self.beginLayerWeightedEx(layer_idx, expert_ids, null, false);
     }
 
     /// Frequency-weighted variant of `beginLayer` passing per-expert token hit counts
@@ -954,10 +1004,20 @@ pub const StreamingMoeExecutor = struct {
         expert_ids: []const u32,
         weights: ?[]const u32,
     ) !ActiveLayerHandle {
+        return self.beginLayerWeightedEx(layer_idx, expert_ids, weights, false);
+    }
+
+    pub fn beginLayerWeightedEx(
+        self: *StreamingMoeExecutor,
+        layer_idx: usize,
+        expert_ids: []const u32,
+        weights: ?[]const u32,
+        cancel_queued_prefetch: bool,
+    ) !ActiveLayerHandle {
         if (layer_idx >= self.layers.len) return error.InvalidLayerIndex;
-        // Drain prefetch targeting this layer (or any in-flight prefetch) so prefetched
-        // experts immediately convert to 0-latency resident hits.
-        self.drainPrefetch();
+        // Reap/drain prefetch targeting this layer so completed experts convert to
+        // 0-latency resident hits without blocking behind unstarted queued prefetches.
+        self.reapPrefetchInternal(cancel_queued_prefetch);
 
         // Record exact lookahead hit accuracy whenever a prior layer predicted `layer_idx`.
         if (self.last_la_layer) |la_layer| {
@@ -1101,6 +1161,7 @@ pub const StreamingMoeExecutor = struct {
         const lspec = self.layers[target_layer];
         var dispatched: usize = 0;
         for (0..pf.count) |i| {
+            self.io_pool.pf_states[i].store(PfJobState.queued, .release);
             const off = lspec.base_offset + @as(u64, pf.expert_ids[i]) * lspec.expert_stride;
             self.io_pool.enqueue(.{
                 .fd = lspec.fd,
@@ -1108,6 +1169,7 @@ pub const StreamingMoeExecutor = struct {
                 .dst = pf.dst_ptrs[i],
                 .len = self.cache.expert_size,
                 .group = .prefetch,
+                .state = &self.io_pool.pf_states[i],
             }) catch break;
             dispatched += 1;
         }
@@ -1118,17 +1180,18 @@ pub const StreamingMoeExecutor = struct {
         }
         if (dispatched < pf.count) {
             // Drain partial batch cleanly rather than leaving slots unready.
-            const ok = self.io_pool.waitGroup(.prefetch);
-            var partial = pf;
-            partial.count = dispatched;
-            self.cache.completePrefetch(&partial, ok);
-            var rest = pf;
-            for (dispatched..pf.count) |j| {
-                rest.slots[j - dispatched] = pf.slots[j];
+            _ = self.io_pool.waitGroup(.prefetch);
+            var completed_ok: usize = 0;
+            for (0..dispatched) |j| {
+                const job_ok = (self.io_pool.pf_states[j].load(.acquire) == PfJobState.done_ok);
+                self.cache.completeSinglePrefetch(pf.slots[j], job_ok);
+                if (job_ok) completed_ok += 1;
             }
-            rest.count = pf.count - dispatched;
-            self.cache.completePrefetch(&rest, false);
-            return if (ok) dispatched else 0;
+            for (dispatched..pf.count) |j| {
+                self.cache.completeSinglePrefetch(pf.slots[j], false);
+            }
+            self.bytes_read_ssd += @as(u64, completed_ok) * @as(u64, self.cache.expert_size);
+            return completed_ok;
         }
 
         self.pending_prefetch = pf;

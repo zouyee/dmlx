@@ -147,6 +147,9 @@ pub const c_api = struct {
     pub extern "c" fn dmlx_mtl_enc_dispatch_tg(enc: ?*anyopaque, gx: u32, gy: u32, gz: u32, tx: u32, ty: u32, tz: u32) void;
     pub extern "c" fn dmlx_mtl_enc_dispatch_threads(enc: ?*anyopaque, gx: u32, gy: u32, gz: u32, tx: u32, ty: u32, tz: u32) void;
     pub extern "c" fn dmlx_mtl_enc_dispatch_indirect(enc: ?*anyopaque, indirect_buf: ?*anyopaque, indirect_off: usize, tx: u32, ty: u32, tz: u32) void;
+    pub extern "c" fn dmlx_mtl_enc_set_indirect_gate(enc: ?*anyopaque, gate_buf: ?*anyopaque, max_slots: u32) void;
+    pub extern "c" fn dmlx_mtl_enc_get_indirect_gate_cursor() u32;
+    pub extern "c" fn dmlx_mtl_enc_indirect_gate_overflowed() i32;
 
     pub extern "c" fn dmlx_mtl_enc_dispatch(enc: ?*anyopaque, d: *const Dispatch) void;
     pub extern "c" fn dmlx_mtl_enc_dispatch_batch(enc: ?*anyopaque, descs: [*]const Dispatch, count: u32) void;

@@ -2161,6 +2161,84 @@ kernel void q4_router_topk8_pack(
     }
 }
 
+// Zero-replay speculative router pack (S <= 8) for StreamingMoE: checks every active
+// expert against the persistent per-layer resident slot map. On 100% resident hit,
+// emits normal `indirect_args` and `trace_cnt` so MoE + downstream layers run in the
+// same CB with zero CPU sync. On any miss, records `spec_status[0] = layer`, saves
+// `indirect_args` into `indirect_saved`, and zeroes `indirect_args` + downstream
+// `gate_args[gate_after .. spec_status[1])` so the CB exits cleanly with zero replay.
+kernel void q4_router_topk8_pack_stream_spec(
+    const device float* logits [[buffer(0)]],
+    device float* top_w [[buffer(1)]],
+    device uint* u_experts [[buffer(2)]],
+    device uint* u_masks [[buffer(3)]],
+    device uint* u_slots [[buffer(4)]],
+    device uint* indirect_args [[buffer(5)]],
+    device uint* indirect_saved [[buffer(6)]],
+    const device uint* resident_map [[buffer(7)]],
+    device uint* gate_args [[buffer(8)]],
+    device uint* spec_status [[buffer(9)]],
+    device uchar* trace_cnt [[buffer(10)]],
+    constant uint4& params [[buffer(11)]],
+    uint tid [[thread_position_in_threadgroup]])
+{
+    const uint S = params.x;
+    const uint layer = params.y;
+    const uint gate_after = params.z;
+    const uint sg = tid >> 5u, lane = tid & 31u, total_pairs = S * 8u;
+    threadgroup uint tg_idx[64];
+    if (sg < S) q4_router_row_topk8(logits, top_w, tg_idx, sg, lane);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    uint mask = 0u, slots = 0u;
+    for (uint i = 0u; i < total_pairs; ++i) {
+        if (tg_idx[i] == tid) {
+            const uint t = i >> 3u, k = i & 7u;
+            mask |= (1u << t);
+            slots |= (k << (4u * t));
+        }
+    }
+    const uint cnt = popcount(mask);
+    trace_cnt[tid] = uchar(min(cnt, 255u));
+    const uint is_mma = (cnt >= 3u) ? 1u : 0u;
+    const uint is_qmv = (cnt == 1u || cnt == 2u) ? 1u : 0u;
+    const uint is_miss = (cnt > 0u && resident_map[tid] == 0xFFFFFFFFu) ? 1u : 0u;
+
+    threadgroup uint tg_s[8], tg_o[8], tg_mma_tot, tg_qmv_tot, tg_miss_tot;
+    const uint mma_pos = q4_sg8_scan_u32(is_mma, sg, lane, tg_s, tg_o, tg_mma_tot);
+    const uint qmv_pos = q4_sg8_scan_u32(is_qmv, sg, lane, tg_s, tg_o, tg_qmv_tot);
+    (void)q4_sg8_scan_u32(is_miss, sg, lane, tg_s, tg_o, tg_miss_tot);
+
+    if (is_mma || is_qmv) {
+        const uint pos = is_mma ? mma_pos : (tg_mma_tot + qmv_pos);
+        u_experts[pos] = tid; u_masks[pos] = mask; u_slots[pos] = slots;
+    }
+
+    if (tg_miss_tot == 0u) {
+        if (tid == 0u) {
+            indirect_args[0] = 16u; indirect_args[1] = tg_mma_tot; indirect_args[2] = 1u;
+            indirect_args[3] = 32u; indirect_args[4] = tg_mma_tot; indirect_args[5] = 1u;
+            indirect_args[6] = 32u; indirect_args[7] = tg_qmv_tot; indirect_args[8] = 1u;
+            indirect_args[9] = 64u; indirect_args[10] = tg_qmv_tot; indirect_args[11] = 1u;
+        }
+    } else {
+        if (tid == 0u) {
+            spec_status[0] = layer;
+            indirect_saved[0] = 16u; indirect_saved[1] = tg_mma_tot; indirect_saved[2] = 1u;
+            indirect_saved[3] = 32u; indirect_saved[4] = tg_mma_tot; indirect_saved[5] = 1u;
+            indirect_saved[6] = 32u; indirect_saved[7] = tg_qmv_tot; indirect_saved[8] = 1u;
+            indirect_saved[9] = 64u; indirect_saved[10] = tg_qmv_tot; indirect_saved[11] = 1u;
+            for (uint i = 0u; i < 12u; ++i) indirect_args[i] = 0u;
+        }
+        const uint total_slots = spec_status[1];
+        const uint start_u = gate_after * 3u;
+        const uint end_u = total_slots * 3u;
+        for (uint i = start_u + tid; i < end_u; i += 256u) {
+            gate_args[i] = 0u;
+        }
+    }
+}
+
 inline void q4_moe_gu_qmv_impl(
     const device bfloat* x, uint e, uint t0, uint t1, bool has1, uint os0, uint os1,
     const device uchar* w_gu, const device bfloat* sc_gu, const device bfloat* bs_gu,

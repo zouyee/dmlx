@@ -347,6 +347,12 @@ static _Thread_local void *t_dmlx_last_enc = NULL;
 static _Thread_local void *t_dmlx_last_cb = NULL;
 static _Thread_local void *t_dmlx_poison_enc = NULL;
 static _Thread_local void *t_dmlx_poison_cb = NULL;
+static _Thread_local void *t_dmlx_gate_enc = NULL;
+static _Thread_local void *t_dmlx_gate_buf = NULL;
+static _Thread_local uint32_t *t_dmlx_gate_ptr = NULL;
+static _Thread_local uint32_t t_dmlx_gate_cursor = 0;
+static _Thread_local uint32_t t_dmlx_gate_max = 0;
+static _Thread_local int32_t t_dmlx_gate_overflow = 0;
 
 static inline int dmlx_force_retained_cb(void) {
     static _Atomic int s_cached = -1;
@@ -496,6 +502,11 @@ void *dmlx_mtl_enc_compute(void *cb, int32_t concurrent) {
 
 void dmlx_mtl_enc_end(void *enc) {
     if (!enc) return;
+    if (__builtin_expect(t_dmlx_gate_enc == enc, 0)) {
+        t_dmlx_gate_enc = NULL;
+        t_dmlx_gate_buf = NULL;
+        t_dmlx_gate_ptr = NULL;
+    }
     if (__builtin_expect(t_dmlx_poison_enc == enc, 0)) {
         t_dmlx_poison_enc = NULL;
     }
@@ -553,14 +564,61 @@ void dmlx_mtl_enc_use_resources(void *enc, void *const *bufs, uint32_t count, ui
     }
 }
 
+void dmlx_mtl_enc_set_indirect_gate(void *enc, void *gate_buf, uint32_t max_slots) {
+    if (enc && gate_buf && max_slots > 0) {
+        t_dmlx_gate_enc = enc;
+        t_dmlx_gate_buf = gate_buf;
+        t_dmlx_gate_ptr = (uint32_t *)[(__bridge id<MTLBuffer>)gate_buf contents];
+        t_dmlx_gate_cursor = 0;
+        t_dmlx_gate_max = max_slots;
+        t_dmlx_gate_overflow = 0;
+    } else {
+        t_dmlx_gate_enc = NULL;
+        t_dmlx_gate_buf = NULL;
+        t_dmlx_gate_ptr = NULL;
+    }
+}
+
+uint32_t dmlx_mtl_enc_get_indirect_gate_cursor(void) {
+    return t_dmlx_gate_cursor;
+}
+
+int32_t dmlx_mtl_enc_indirect_gate_overflowed(void) {
+    return t_dmlx_gate_overflow;
+}
+
+static inline void dmlx_enc_dispatch_tg_gated(
+    void *enc_raw,
+    id<MTLComputeCommandEncoder> e,
+    uint32_t gx, uint32_t gy, uint32_t gz,
+    uint32_t tx, uint32_t ty, uint32_t tz
+) {
+    if (__builtin_expect(t_dmlx_gate_enc == enc_raw && t_dmlx_gate_buf != NULL, 0)) {
+        if (__builtin_expect(t_dmlx_gate_cursor < t_dmlx_gate_max && t_dmlx_gate_ptr != NULL, 1)) {
+            const uint32_t slot = t_dmlx_gate_cursor++;
+            t_dmlx_gate_ptr[slot * 3u + 0u] = gx;
+            t_dmlx_gate_ptr[slot * 3u + 1u] = gy;
+            t_dmlx_gate_ptr[slot * 3u + 2u] = gz;
+            [e dispatchThreadgroupsWithIndirectBuffer:(__bridge id<MTLBuffer>)t_dmlx_gate_buf
+                                 indirectBufferOffset:(NSUInteger)slot * 12u
+                                threadsPerThreadgroup:MTLSizeMake(tx, ty, tz)];
+        } else {
+            t_dmlx_gate_overflow = 1;
+            dmlx_poison_encoder(enc_raw);
+        }
+        return;
+    }
+    [e dispatchThreadgroups:MTLSizeMake(gx, gy, gz)
+      threadsPerThreadgroup:MTLSizeMake(tx, ty, tz)];
+}
+
 void dmlx_mtl_enc_dispatch_tg(
     void *enc,
     uint32_t gx, uint32_t gy, uint32_t gz,
     uint32_t tx, uint32_t ty, uint32_t tz
 ) {
     if (!enc || __builtin_expect(t_dmlx_poison_enc == enc, 0)) return;
-    [(__bridge id<MTLComputeCommandEncoder>)enc dispatchThreadgroups:MTLSizeMake(gx, gy, gz)
-                                               threadsPerThreadgroup:MTLSizeMake(tx, ty, tz)];
+    dmlx_enc_dispatch_tg_gated(enc, (__bridge id<MTLComputeCommandEncoder>)enc, gx, gy, gz, tx, ty, tz);
 }
 
 void dmlx_mtl_enc_dispatch_threads(
@@ -569,6 +627,11 @@ void dmlx_mtl_enc_dispatch_threads(
     uint32_t tx, uint32_t ty, uint32_t tz
 ) {
     if (!enc || __builtin_expect(t_dmlx_poison_enc == enc, 0)) return;
+    if (__builtin_expect(t_dmlx_gate_enc == enc && t_dmlx_gate_buf != NULL, 0)) {
+        t_dmlx_gate_overflow = 1;
+        dmlx_poison_encoder(enc);
+        return;
+    }
     [(__bridge id<MTLComputeCommandEncoder>)enc dispatchThreads:MTLSizeMake(gx, gy, gz)
                                           threadsPerThreadgroup:MTLSizeMake(tx, ty, tz)];
 }
@@ -604,12 +667,16 @@ static inline void encode_one_dispatch(void *enc_raw, id<MTLComputeCommandEncode
     if (d->bytes2_ptr && d->bytes2_len > 0) {
         dmlx_enc_set_bytes(e, ec, d->bytes2_ptr, (NSUInteger)d->bytes2_len, d->bytes2_idx);
     }
-    const MTLSize grid = MTLSizeMake(d->grid[0], d->grid[1], d->grid[2]);
-    const MTLSize tg = MTLSizeMake(d->tg[0], d->tg[1], d->tg[2]);
     if (d->use_threads) {
-        [e dispatchThreads:grid threadsPerThreadgroup:tg];
+        if (__builtin_expect(t_dmlx_gate_enc == enc_raw && t_dmlx_gate_buf != NULL, 0)) {
+            t_dmlx_gate_overflow = 1;
+            dmlx_poison_encoder(enc_raw);
+            return;
+        }
+        [e dispatchThreads:MTLSizeMake(d->grid[0], d->grid[1], d->grid[2])
+            threadsPerThreadgroup:MTLSizeMake(d->tg[0], d->tg[1], d->tg[2])];
     } else {
-        [e dispatchThreadgroups:grid threadsPerThreadgroup:tg];
+        dmlx_enc_dispatch_tg_gated(enc_raw, e, d->grid[0], d->grid[1], d->grid[2], d->tg[0], d->tg[1], d->tg[2]);
     }
     if (d->barrier_after) {
         [e memoryBarrierWithScope:MTLBarrierScopeBuffers];

@@ -593,7 +593,7 @@ pub const Qwen4NativeRunner = struct {
             errdefer ds2.deinit();
             try self.configureTapsInPlace(&ds2_mod.dspine2_tap_ids, true);
             self.ds2 = ds2;
-            self.max_draft_nodes = @min(@max(max_draft, 1), 7);
+            self.max_draft_nodes = self.effectiveStreamingDraftCap(@min(@max(max_draft, 1), 7));
             self.spec.setMaxNodes(self.max_draft_nodes);
             std.log.info("[qwen4] Zero-MLX native DSpine2-b8 active from {s} (max_draft={d}, zero_draft_kv=true)", .{
                 drafter_dir,
@@ -616,7 +616,7 @@ pub const Qwen4NativeRunner = struct {
             .greedy_prune = false,
         });
         self.df2 = df2;
-        self.max_draft_nodes = @min(@max(max_draft, 1), 7);
+        self.max_draft_nodes = self.effectiveStreamingDraftCap(@min(@max(max_draft, 1), 7));
         self.spec.setMaxNodes(self.max_draft_nodes);
         std.log.info("[qwen4] Zero-MLX native DFlash2 active from {s} (max_draft={d}, taps={any})", .{
             drafter_dir,
@@ -1329,6 +1329,21 @@ pub const Qwen4NativeRunner = struct {
         out_tokens: []u32,
     ) !usize {
         return self.stepSpeculativeImpl(anchor_tok, params, out_tokens);
+    }
+
+    /// Cap speculative draft width under StreamingMoE when LRFU cache covers <85% of
+    /// routed experts: trimming low-probability tail draft nodes (7 -> 5) reduces unique
+    /// active experts per layer (~45 -> ~32), avoiding super-linear NVMe miss amplification
+    /// while preserving lossless target distribution. Override via DMLX_STREAMING_MOE_MAX_DRAFT.
+    fn effectiveStreamingDraftCap(self: *const Qwen4NativeRunner, base_max: usize) usize {
+        const st = self.streaming_moe orelse return base_max;
+        if (std.c.getenv("DMLX_STREAMING_MOE_MAX_DRAFT")) |raw| {
+            const parsed = std.fmt.parseInt(usize, std.mem.span(raw), 10) catch 0;
+            if (parsed >= 1 and parsed <= 7) return @min(base_max, parsed);
+        }
+        const total_experts: usize = self.weights.layers.len * 256;
+        if (total_experts == 0 or st.cache.slots.len * 100 >= total_experts * 85) return base_max;
+        return @min(base_max, 5);
     }
 
     fn stepSpeculativeImpl(
