@@ -21,7 +21,7 @@ const runtime_config = @import("../runtime_config.zig");
 const attn_mod = @import("metal_prefill_attn.zig");
 const lmhead_mod = @import("metal_lmhead.zig");
 const q4_ane_mod = @import("qwen4_ane.zig");
-const memory_mod = @import("../memory.zig");
+const stream_eng_mod = @import("streaming_moe_engine.zig");
 const streaming_mod = @import("../models/common/streaming_moe.zig");
 
 const mtl = shim.c_api;
@@ -30,7 +30,6 @@ const Q4_MAX_LAYERS: usize = 48;
 const Q4_MAX_GDN: usize = 36;
 const Q4_MAX_FULL: usize = 16;
 pub const Q4_MAX_TAPS: usize = 8;
-const Q4_SPEC_MAX_GATES: u32 = 4096;
 const Q4_MAX_L: usize = 64;
 const Q4_MAX_PREFILL: usize = @intCast(vc.MOE_PREFILL_MAX_CHUNK);
 const Q4_MAX_SLOTS: usize = 32;
@@ -621,21 +620,7 @@ const Qwen4EngineImpl = struct {
     b_moe_mid: ?*anyopaque = null,
     b_moe_d_out: ?*anyopaque = null,
     b_la_router_logits: ?*anyopaque = null,
-    b_la_counts: ?*anyopaque = null,
-    b_stream_slot_map: ?*anyopaque = null,
-    b_stream_resident_map: ?*anyopaque = null,
-    b_stream_gate_args: ?*anyopaque = null,
-    b_stream_spec_status: ?*anyopaque = null,
-    b_stream_indirect_saved: ?*anyopaque = null,
-    b_stream_trace_cnt: ?*anyopaque = null,
-    streaming_moe: ?*anyopaque = null,
-    streaming_slot_stride: u32 = 0,
-    streaming_lookahead: bool = true,
-    spec_ema_dec1: f32 = 16.0,
-    spec_ema_tree: f32 = 8.0,
-    spec_cooldown_dec1: u8 = 0,
-    spec_cooldown_tree: u8 = 0,
-    stream_slab: vc.BufSlice = .{},
+    stream_eng: ?stream_eng_mod.StreamingMoeEngine = null,
     b_sh_gu: ?*anyopaque = null,
     b_sh_mid: ?*anyopaque = null,
     b_sh_out: ?*anyopaque = null,
@@ -748,12 +733,11 @@ const Qwen4EngineImpl = struct {
         for (&self.gdn_replay) |*r| r.deinit();
         for (&self.full_raw_k) |*b| shim.release(b);
         for (&self.qsa_slots) |*qs| qs.deinit();
-        if (self.streaming_moe) |raw_st| {
-            const st: *streaming_mod.StreamingMoeExecutor = @ptrCast(@alignCast(raw_st));
-            st.cache.detachResidentMap();
+        if (self.stream_eng) |*se| {
+            se.deinit();
+            self.stream_eng = null;
         }
         vc.releasePrefixedFields(self, "b_");
-        self.stream_slab.deinit();
 
         self.ple.deinit();
         self.final_mixer.deinit();
@@ -1260,22 +1244,22 @@ pub export fn qwen4_native_create(desc_opt: ?*const Qwen4ModelDesc) callconv(.c)
             alloc.destroy(e);
             return null;
         }
-        e.streaming_moe = desc.streaming_moe;
-        e.streaming_slot_stride = desc.streaming_slot_stride;
-        e.streaming_lookahead = (desc.streaming_lookahead != 0);
-        // Pin streaming DMA slab in MTLResidencySet on >16 GB hosts to eliminate
-        // per-CB page-table attachment overhead across 40-80 command buffers/step.
-        e.stream_slab = vc.wrapPtr(
+        e.stream_eng = stream_eng_mod.StreamingMoeEngine.init(
             dev,
-            desc.streaming_slab_ptr,
+            e.queue.?,
+            @ptrCast(@alignCast(desc.streaming_moe.?)),
+            desc.streaming_slab_ptr.?,
             desc.streaming_slab_bytes,
-            if (memory_mod.getSystemMemoryBytes() > 16 * 1024 * 1024 * 1024) &rl else null,
-        );
-        if (e.stream_slab.buf == null) {
+            desc.streaming_slot_stride,
+            @intCast(e.num_layers),
+            256,
+            desc.streaming_lookahead != 0,
+            &rl,
+        ) orelse {
             e.deinit();
             alloc.destroy(e);
             return null;
-        }
+        };
     }
 
     const exp_rl: ?*vc.ResidencyList = if (desc.unpin_routed_experts != 0) null else &rl;
@@ -1414,23 +1398,13 @@ pub export fn qwen4_native_create(desc_opt: ?*const Qwen4ModelDesc) callconv(.c)
         return null;
     }
     if (is_streaming_moe) {
-        const nl_u: usize = @intCast(e.num_layers);
         if (!vc.allocBufs(dev, &.{
             .{ .slot = &e.b_la_router_logits, .bytes = Q4_MAX_PREFILL * 256 * @sizeOf(f32), .private = true },
-            .{ .slot = &e.b_la_counts, .bytes = 256 * 4, .private = false },
-            .{ .slot = &e.b_stream_slot_map, .bytes = 256 * 4, .private = false },
-            .{ .slot = &e.b_stream_resident_map, .bytes = nl_u * 256 * @sizeOf(u32), .private = false },
-            .{ .slot = &e.b_stream_gate_args, .bytes = @as(usize, Q4_SPEC_MAX_GATES) * 3 * @sizeOf(u32), .private = false },
-            .{ .slot = &e.b_stream_spec_status, .bytes = 4 * @sizeOf(u32), .private = false },
-            .{ .slot = &e.b_stream_indirect_saved, .bytes = 12 * @sizeOf(u32), .private = false },
-            .{ .slot = &e.b_stream_trace_cnt, .bytes = nl_u * 256, .private = false },
         }, &rl)) {
             e.deinit();
             alloc.destroy(e);
             return null;
         }
-        const st: *streaming_mod.StreamingMoeExecutor = @ptrCast(@alignCast(e.streaming_moe.?));
-        st.cache.attachResidentMap(vc.bufPtr(u32, e.b_stream_resident_map)[0 .. nl_u * 256], 256);
     }
     // Disjoint-phase Private scratch aliases (retained so releasePrefixedFields stays safe).
     e.b_pf_gdn_in_all = shim.retain(e.b_moe_d_out);
@@ -2745,25 +2719,26 @@ fn encodeStreamMoeWave(
     is_prefill: bool,
     S_mlp: u32,
 ) void {
-    const stride = e.streaming_slot_stride;
+    const se = &e.stream_eng.?;
+    const stride = se.slot_stride;
     if (use_decode_moe) {
         const ce1 = vc.CmdEncoder.init(enc, ec);
-        ce1.runIndirect(e.p_moe_gu_qmv_stream, .{ e.b_mixed, e.b_u_experts, e.b_u_masks, e.b_u_slots, e.stream_slab, slot_map, e.b_moe_mid, e.b_moe_indirect, stride }, e.b_moe_indirect, 24, .{ 128, 1, 1 });
+        ce1.runIndirect(e.p_moe_gu_qmv_stream, .{ e.b_mixed, e.b_u_experts, e.b_u_masks, e.b_u_slots, se.slab, slot_map, e.b_moe_mid, e.b_moe_indirect, stride }, e.b_moe_indirect, 24, .{ 128, 1, 1 });
         ce1.pso(e.p_moe_gu_sg8_stream);
-        ce1.bindFrom(4, .{ e.stream_slab, slot_map, e.b_moe_mid, stride });
+        ce1.bindFrom(4, .{ se.slab, slot_map, e.b_moe_mid, stride });
         mtl.dmlx_mtl_enc_dispatch_indirect(enc, e.b_moe_indirect, 0, 128, 1, 1);
         ce1.barrier();
 
         const ce2 = vc.CmdEncoder.init(enc, ec);
-        ce2.runIndirect(e.p_moe_down_qmv_stream, .{ e.b_moe_mid, e.b_u_experts, e.b_u_masks, e.b_u_slots, e.stream_slab, slot_map, e.b_moe_d_out, e.b_moe_indirect, stride }, e.b_moe_indirect, 36, .{ 128, 1, 1 });
+        ce2.runIndirect(e.p_moe_down_qmv_stream, .{ e.b_moe_mid, e.b_u_experts, e.b_u_masks, e.b_u_slots, se.slab, slot_map, e.b_moe_d_out, e.b_moe_indirect, stride }, e.b_moe_indirect, 36, .{ 128, 1, 1 });
         ce2.pso(e.p_moe_down_sg8_stream);
-        ce2.bindFrom(4, .{ e.stream_slab, slot_map, e.b_moe_d_out, stride });
+        ce2.bindFrom(4, .{ se.slab, slot_map, e.b_moe_d_out, stride });
         mtl.dmlx_mtl_enc_dispatch_indirect(enc, e.b_moe_indirect, 12, 128, 1, 1);
         ce2.barrier();
     } else {
         const mma_work_off: usize = 256 * @sizeOf(u32);
         const ce1 = vc.CmdEncoder.init(enc, ec);
-        ce1.runIndirect(e.p_moe_gu_qmv_prefill_stream, .{ e.b_mixed, e.b_pf_work_exp, e.b_pf_work_off, e.b_pf_work_cnt, e.b_pf_pairs, e.stream_slab, slot_map, e.b_moe_mid, stride }, e.b_moe_indirect, 24, .{ 128, 1, 1 });
+        ce1.runIndirect(e.p_moe_gu_qmv_prefill_stream, .{ e.b_mixed, e.b_pf_work_exp, e.b_pf_work_off, e.b_pf_work_cnt, e.b_pf_pairs, se.slab, slot_map, e.b_moe_mid, stride }, e.b_moe_indirect, 24, .{ 128, 1, 1 });
         if (!is_prefill or S_mlp > 1) {
             ce1.pso(e.p_moe_gu_prefill_stream);
             ce1.bindFrom(1, .{ vc.bo(e.b_pf_work_exp, mma_work_off), vc.bo(e.b_pf_work_off, mma_work_off), vc.bo(e.b_pf_work_cnt, mma_work_off) });
@@ -2772,7 +2747,7 @@ fn encodeStreamMoeWave(
         ce1.barrier();
 
         const ce2 = vc.CmdEncoder.init(enc, ec);
-        ce2.runIndirect(e.p_moe_down_qmv_prefill_stream, .{ e.b_moe_mid, e.b_pf_work_exp, e.b_pf_work_off, e.b_pf_work_cnt, e.b_pf_pairs, e.stream_slab, slot_map, e.b_moe_d_out, stride }, e.b_moe_indirect, 36, .{ 128, 1, 1 });
+        ce2.runIndirect(e.p_moe_down_qmv_prefill_stream, .{ e.b_moe_mid, e.b_pf_work_exp, e.b_pf_work_off, e.b_pf_work_cnt, e.b_pf_pairs, se.slab, slot_map, e.b_moe_d_out, stride }, e.b_moe_indirect, 36, .{ 128, 1, 1 });
         if (!is_prefill or S_mlp > 1) {
             ce2.pso(e.p_moe_down_prefill_stream);
             ce2.bindFrom(1, .{ vc.bo(e.b_pf_work_exp, mma_work_off), vc.bo(e.b_pf_work_off, mma_work_off), vc.bo(e.b_pf_work_cnt, mma_work_off) });
@@ -2796,104 +2771,52 @@ fn encodeQ4StreamSharedExpert(
     mtl.dmlx_mtl_enc_barrier(enc);
 }
 
-/// Zero-replay speculative MoE sublayer (S <= 8): checks `resident_map[li]` on GPU,
-/// overlaps SharedExpert with routed MoE on 100% resident hit, and gates out all
-/// downstream dispatches on any miss with zero replay.
-fn encodeQ4StreamSpecMoe(
+const Q4StreamHooks = struct {
     e: *Qwen4EngineImpl,
-    enc: *anyopaque,
-    ec: *shim.EncoderCache,
-    li: i32,
     lb: *const Q4LayerBufs,
-    cur_h_p: *?*anyopaque,
-    h_ping_p: *usize,
+    cur_h: ?*anyopaque,
+    next_h: ?*anyopaque,
     next_w: vc.BufSlice,
     S_mlp: u32,
-) void {
-    const li_u: usize = @intCast(li);
-    const rmap_slice = vc.bo(e.b_stream_resident_map, li_u * 256 * @sizeOf(u32));
-    const trace_slice = vc.bo(e.b_stream_trace_cnt, li_u * 256);
-    const stride = e.streaming_slot_stride;
+    use_decode_moe: bool,
+    is_prefill: bool,
 
-    encodeRouterGemm(e, enc, ec, lb.router_w_t, e.b_router_logits, S_mlp, false);
-    mtl.dmlx_mtl_enc_barrier(enc);
-
-    const gate_after = mtl.dmlx_mtl_enc_get_indirect_gate_cursor() + 1;
-    const params = [4]u32{ S_mlp, @intCast(li), gate_after, 0 };
-    vc.CmdEncoder.init(enc, ec).runTgB(e.p_router_topk8_pack_stream_spec, .{
-        e.b_router_logits,
-        e.b_top_w,
-        e.b_u_experts,
-        e.b_u_masks,
-        e.b_u_slots,
-        e.b_moe_indirect,
-        e.b_stream_indirect_saved,
-        rmap_slice,
-        e.b_stream_gate_args,
-        e.b_stream_spec_status,
-        trace_slice,
-        params,
-    }, .{ 1, 1, 1 }, .{ 256, 1, 1 });
-
-    // On hit, run SharedExpert concurrently with routed MoE; on miss, gate_args and
-    // indirect_args are zeroed so every dispatch below executes as a 0-TG no-op.
-    encQmmPrefill(e, enc, ec, e.b_mixed, 0, &lb.sh_gate_up, e.b_sh_gu, S_mlp);
-    {
-        const ce1 = vc.CmdEncoder.init(enc, ec);
-        ce1.runIndirect(e.p_moe_gu_qmv_stream, .{ e.b_mixed, e.b_u_experts, e.b_u_masks, e.b_u_slots, e.stream_slab, rmap_slice, e.b_moe_mid, e.b_moe_indirect, stride }, e.b_moe_indirect, 24, .{ 128, 1, 1 });
-        ce1.pso(e.p_moe_gu_sg8_stream);
-        ce1.bindFrom(4, .{ e.stream_slab, rmap_slice, e.b_moe_mid, stride });
-        mtl.dmlx_mtl_enc_dispatch_indirect(enc, e.b_moe_indirect, 0, 128, 1, 1);
-        ce1.barrier();
+    pub fn encodeShared(self: @This(), enc: *anyopaque, ec: *shim.EncoderCache) void {
+        encodeQ4StreamSharedExpert(self.e, enc, ec, self.lb, self.S_mlp);
     }
-    {
-        const ce2 = vc.CmdEncoder.init(enc, ec);
-        ce2.runTg(e.p_swiglu_sh, .{ e.b_sh_gu, e.b_sh_mid, S_mlp }, .{ 2, S_mlp, 1 }, .{ 256, 1, 1 });
-        ce2.runIndirect(e.p_moe_down_qmv_stream, .{ e.b_moe_mid, e.b_u_experts, e.b_u_masks, e.b_u_slots, e.stream_slab, rmap_slice, e.b_moe_d_out, e.b_moe_indirect, stride }, e.b_moe_indirect, 36, .{ 128, 1, 1 });
-        ce2.pso(e.p_moe_down_sg8_stream);
-        ce2.bindFrom(4, .{ e.stream_slab, rmap_slice, e.b_moe_d_out, stride });
-        mtl.dmlx_mtl_enc_dispatch_indirect(enc, e.b_moe_indirect, 12, 128, 1, 1);
-        ce2.barrier();
+
+    pub fn encodeWave(self: @This(), enc: *anyopaque, ec: *shim.EncoderCache, slot_map: vc.BufOff) void {
+        encodeStreamMoeWave(self.e, enc, ec, slot_map, self.use_decode_moe, self.is_prefill, self.S_mlp);
     }
-    encQmmPrefill(e, enc, ec, e.b_sh_mid, 0, &lb.sh_down, e.b_sh_out, S_mlp);
-    mtl.dmlx_mtl_enc_barrier(enc);
 
-    const next_h = e.b_h[h_ping_p.*];
-    h_ping_p.* ^= 1;
-    vc.CmdEncoder.init(enc, ec).runTgB(e.p_moe_hc_combine_rmsnorm, .{ cur_h_p.*, e.b_moe_d_out, e.b_top_w, e.b_sh_out, e.b_sh_gu, e.b_inj, next_w, next_h, e.b_normed, S_mlp }, .{ 1, 4, S_mlp }, .{ 256, 1, 1 });
-    cur_h_p.* = next_h;
-}
+    pub fn encodeCombine(self: @This(), enc: *anyopaque, ec: *shim.EncoderCache) void {
+        vc.CmdEncoder.init(enc, ec).runTgB(
+            self.e.p_moe_hc_combine_rmsnorm,
+            .{ self.cur_h, self.e.b_moe_d_out, self.e.b_top_w, self.e.b_sh_out, self.e.b_sh_gu, self.e.b_inj, self.next_w, self.next_h, self.e.b_normed, self.S_mlp },
+            .{ 1, 4, self.S_mlp },
+            .{ 256, 1, 1 },
+        );
+    }
+};
 
-/// Resolve the single layer `miss_li` where `q4_router_topk8_pack_stream_spec` detected
-/// a cache miss without re-running Attention/GDN or Router, overlapping SharedExpert +
-/// resident hits with async NVMe `pread` for missing experts. When `miss_li + 1 < num_layers`,
-/// pipelines the final wave's MoE + HC combine directly into `cb_out`/`enc_out` and transfers
-/// slot pin ownership to `prev_handle` to eliminate one GPU-CPU sync per miss.
-fn resolveStreamSpecMissLayer(
+const Q4PleWaiter = struct {
     e: *Qwen4EngineImpl,
-    st: *streaming_mod.StreamingMoeExecutor,
-    miss_li: i32,
-    lb: *const Q4LayerBufs,
-    cur_h_p: *?*anyopaque,
-    h_ping_p: *usize,
-    next_w: vc.BufSlice,
-    S_mlp: u32,
-    cb_out: *?*anyopaque,
-    enc_out: *?*anyopaque,
-    ec_out: *shim.EncoderCache,
-    prev_handle: *?streaming_mod.ActiveLayerHandle,
-) i32 {
-    const ind_dst = vc.bufPtr(u32, e.b_moe_indirect)[0..12];
-    const ind_src = vc.bufConstPtr(u32, e.b_stream_indirect_saved)[0..12];
-    @memcpy(ind_dst, ind_src);
+    pending: *bool,
 
-    var active_ids: [256]u32 = undefined;
-    var active_weights: [256]u32 = undefined;
-    var n_active: usize = 0;
-    var exp_slot = [_]u16{0xFFFF} ** 256;
-    const tot_u = @min(@as(usize, ind_dst[1]) + @as(usize, ind_dst[7]), 128);
+    pub fn wait(self: @This()) bool {
+        if (!self.pending.*) return true;
+        self.pending.* = false;
+        return self.e.ple_worker.wait() == 0;
+    }
+};
+
+fn collectQ4DecodeActiveExperts(e: *const Qwen4EngineImpl, active_ids: *[256]u32, active_weights: *[256]u32) usize {
+    const ind = vc.bufConstPtr(u32, e.b_moe_indirect);
+    const tot_u = @min(@as(usize, ind[1]) + @as(usize, ind[7]), 128);
     const u_exp = vc.bufConstPtr(u32, e.b_u_experts);
     const u_masks = vc.bufConstPtr(u32, e.b_u_masks);
+    var n_active: usize = 0;
+    var exp_slot = [_]u16{0xFFFF} ** 256;
     for (0..tot_u) |i| {
         const eid = u_exp[i];
         if (eid < 256) {
@@ -2908,137 +2831,132 @@ fn resolveStreamSpecMissLayer(
             }
         }
     }
+    return n_active;
+}
+
+/// Zero-replay speculative MoE sublayer (S <= 8): checks `resident_map[li]` on GPU,
+/// overlaps SharedExpert with routed MoE on 100% resident hit, and gates out all
+/// downstream dispatches on any miss with zero replay.
+fn encodeQ4StreamSpecMoe(
+    e: *Qwen4EngineImpl,
+    enc: *anyopaque,
+    ec: *shim.EncoderCache,
+    li: i32,
+    lb: *const Q4LayerBufs,
+    cur_h_p: *?*anyopaque,
+    h_ping_p: *usize,
+    next_w: vc.BufSlice,
+    S_mlp: u32,
+) void {
+    const se = &e.stream_eng.?;
+    const li_u: usize = @intCast(li);
+    const rmap_slice = se.residentMapSlice(li_u);
+    const trace_slice = se.traceSlice(li_u);
+    const stride = se.slot_stride;
+
+    encodeRouterGemm(e, enc, ec, lb.router_w_t, e.b_router_logits, S_mlp, false);
+    mtl.dmlx_mtl_enc_barrier(enc);
+
+    const gate_after = mtl.dmlx_mtl_enc_get_indirect_gate_cursor() + 1;
+    const params = [4]u32{ S_mlp, @intCast(li), gate_after, 0 };
+    vc.CmdEncoder.init(enc, ec).runTgB(e.p_router_topk8_pack_stream_spec, .{
+        e.b_router_logits,
+        e.b_top_w,
+        e.b_u_experts,
+        e.b_u_masks,
+        e.b_u_slots,
+        e.b_moe_indirect,
+        se.b_indirect_saved,
+        rmap_slice,
+        se.b_gate_args,
+        se.b_spec_status,
+        trace_slice,
+        params,
+    }, .{ 1, 1, 1 }, .{ 256, 1, 1 });
+
+    // On hit, run SharedExpert concurrently with routed MoE; on miss, gate_args and
+    // indirect_args are zeroed so every dispatch below executes as a 0-TG no-op.
+    encQmmPrefill(e, enc, ec, e.b_mixed, 0, &lb.sh_gate_up, e.b_sh_gu, S_mlp);
+    {
+        const ce1 = vc.CmdEncoder.init(enc, ec);
+        ce1.runIndirect(e.p_moe_gu_qmv_stream, .{ e.b_mixed, e.b_u_experts, e.b_u_masks, e.b_u_slots, se.slab, rmap_slice, e.b_moe_mid, e.b_moe_indirect, stride }, e.b_moe_indirect, 24, .{ 128, 1, 1 });
+        ce1.pso(e.p_moe_gu_sg8_stream);
+        ce1.bindFrom(4, .{ se.slab, rmap_slice, e.b_moe_mid, stride });
+        mtl.dmlx_mtl_enc_dispatch_indirect(enc, e.b_moe_indirect, 0, 128, 1, 1);
+        ce1.barrier();
+    }
+    {
+        const ce2 = vc.CmdEncoder.init(enc, ec);
+        ce2.runTg(e.p_swiglu_sh, .{ e.b_sh_gu, e.b_sh_mid, S_mlp }, .{ 2, S_mlp, 1 }, .{ 256, 1, 1 });
+        ce2.runIndirect(e.p_moe_down_qmv_stream, .{ e.b_moe_mid, e.b_u_experts, e.b_u_masks, e.b_u_slots, se.slab, rmap_slice, e.b_moe_d_out, e.b_moe_indirect, stride }, e.b_moe_indirect, 36, .{ 128, 1, 1 });
+        ce2.pso(e.p_moe_down_sg8_stream);
+        ce2.bindFrom(4, .{ se.slab, rmap_slice, e.b_moe_d_out, stride });
+        mtl.dmlx_mtl_enc_dispatch_indirect(enc, e.b_moe_indirect, 12, 128, 1, 1);
+        ce2.barrier();
+    }
+    encQmmPrefill(e, enc, ec, e.b_sh_mid, 0, &lb.sh_down, e.b_sh_out, S_mlp);
+    mtl.dmlx_mtl_enc_barrier(enc);
 
     const next_h = e.b_h[h_ping_p.*];
     h_ping_p.* ^= 1;
-    const slot_cap = st.cache.slots.len;
-    if (slot_cap == 0) return -1;
-    const wave_cap: usize = if (n_active <= slot_cap) @max(n_active, 1) else @min(slot_cap, @max(@as(usize, 8), slot_cap / 2));
-    const smap = vc.bufPtr(u32, e.b_stream_slot_map)[0..256];
-    const smap_slice = vc.bo(e.b_stream_slot_map, 0);
-    const can_pipeline_next = (miss_li + 1 < e.num_layers);
-
-    var sh_encoded = false;
-    var w_off: usize = 0;
-    while (w_off < n_active) {
-        const w_end = @min(w_off + wave_cap, n_active);
-        const is_last_wave = (w_end == n_active);
-        const wave_ids = active_ids[w_off..w_end];
-        const wave_weights = active_weights[w_off..w_end];
-
-        var handle = st.beginLayerWeightedEx(@intCast(miss_li), wave_ids, wave_weights, true) catch return -1;
-        var handle_owned = true;
-        defer if (handle_owned) st.endLayer(&handle);
-
-        const overlap_missing = (handle.plan.missing_count > 0 and (handle.plan.resident_count > 0 or !sh_encoded));
-        if (overlap_missing) {
-            if (handle.plan.resident_count > 0) {
-                @memset(smap, 0xFFFF_FFFF);
-                for (0..handle.plan.resident_count) |ri| {
-                    const epos = handle.plan.resident_expert_pos[ri];
-                    smap[wave_ids[epos]] = @intCast(handle.plan.resident_slots[ri]);
-                }
-            }
-            var cb_res: ?*anyopaque = mtl.dmlx_mtl_cmdbuf_create(e.queue, 1) orelse return -1;
-            var enc_res: ?*anyopaque = mtl.dmlx_mtl_enc_compute(cb_res, 1) orelse {
-                shim.release(&cb_res);
-                return -1;
-            };
-            var ec_res = shim.EncoderCache{};
-            if (!sh_encoded) {
-                encodeQ4StreamSharedExpert(e, enc_res.?, &ec_res, lb, S_mlp);
-                sh_encoded = true;
-            }
-            if (handle.plan.resident_count > 0) {
-                encodeStreamMoeWave(e, enc_res.?, &ec_res, smap_slice, true, false, S_mlp);
-            }
-            mtl.dmlx_mtl_enc_end(enc_res);
-            shim.release(&enc_res);
-            mtl.dmlx_mtl_cmdbuf_commit(cb_res);
-
-            const wait_res = st.waitMissing(&handle);
-            mtl.dmlx_mtl_cmdbuf_wait(cb_res);
-            const res_err = mtl.dmlx_mtl_cmdbuf_has_error(cb_res);
-            shim.release(&cb_res);
-            if (res_err != 0) return -1;
-            wait_res catch return -1;
-
-            @memset(smap, 0xFFFF_FFFF);
-            for (0..handle.plan.missing_count) |mi| {
-                smap[handle.plan.missing_expert_ids[mi]] = @intCast(handle.plan.missing_slots[mi]);
-            }
-        } else {
-            st.waitMissing(&handle) catch return -1;
-            @memset(smap, 0xFFFF_FFFF);
-            for (0..handle.plan.total_count) |i| {
-                smap[wave_ids[i]] = @intCast(handle.plan.slot_for_expert[i]);
-            }
-        }
-
-        if (is_last_wave and can_pipeline_next and slot_cap >= wave_ids.len + 16) {
-            cb_out.* = mtl.dmlx_mtl_cmdbuf_create(e.queue, 1) orelse return -1;
-            enc_out.* = mtl.dmlx_mtl_enc_compute(cb_out.*, 1) orelse {
-                shim.release(cb_out);
-                return -1;
-            };
-            ec_out.reset();
-            if (!sh_encoded) {
-                encodeQ4StreamSharedExpert(e, enc_out.*.?, ec_out, lb, S_mlp);
-                sh_encoded = true;
-            }
-            encodeStreamMoeWave(e, enc_out.*.?, ec_out, smap_slice, true, false, S_mlp);
-            vc.CmdEncoder.init(enc_out.*.?, ec_out).runTgB(e.p_moe_hc_combine_rmsnorm, .{ cur_h_p.*, e.b_moe_d_out, e.b_top_w, e.b_sh_out, e.b_sh_gu, e.b_inj, next_w, next_h, e.b_normed, S_mlp }, .{ 1, 4, S_mlp }, .{ 256, 1, 1 });
-            cur_h_p.* = next_h;
-            prev_handle.* = handle;
-            handle_owned = false;
-            return 0;
-        }
-
-        var cb_moe: ?*anyopaque = mtl.dmlx_mtl_cmdbuf_create(e.queue, 1) orelse return -1;
-        defer shim.release(&cb_moe);
-        var enc_moe: ?*anyopaque = mtl.dmlx_mtl_enc_compute(cb_moe, 1) orelse return -1;
-        var ec_moe = shim.EncoderCache{};
-        if (!sh_encoded) {
-            encodeQ4StreamSharedExpert(e, enc_moe.?, &ec_moe, lb, S_mlp);
-            sh_encoded = true;
-        }
-        encodeStreamMoeWave(e, enc_moe.?, &ec_moe, smap_slice, true, false, S_mlp);
-        if (is_last_wave) {
-            vc.CmdEncoder.init(enc_moe.?, &ec_moe).runTgB(e.p_moe_hc_combine_rmsnorm, .{ cur_h_p.*, e.b_moe_d_out, e.b_top_w, e.b_sh_out, e.b_sh_gu, e.b_inj, next_w, next_h, e.b_normed, S_mlp }, .{ 1, 4, S_mlp }, .{ 256, 1, 1 });
-        }
-        mtl.dmlx_mtl_enc_end(enc_moe);
-        shim.release(&enc_moe);
-        if (mtl.dmlx_mtl_cmdbuf_commit_and_wait(cb_moe, "q4_stream_spec_miss") != 0) return -1;
-
-        w_off = w_end;
-    }
-
+    vc.CmdEncoder.init(enc, ec).runTgB(e.p_moe_hc_combine_rmsnorm, .{ cur_h_p.*, e.b_moe_d_out, e.b_top_w, e.b_sh_out, e.b_sh_gu, e.b_inj, next_w, next_h, e.b_normed, S_mlp }, .{ 1, 4, S_mlp }, .{ 256, 1, 1 });
     cur_h_p.* = next_h;
-    cb_out.* = mtl.dmlx_mtl_cmdbuf_create(e.queue, 1) orelse return -1;
-    enc_out.* = mtl.dmlx_mtl_enc_compute(cb_out.*, 1) orelse {
-        shim.release(cb_out);
-        return -1;
+}
+
+/// Resolve the single layer `miss_li` where `q4_router_topk8_pack_stream_spec` detected
+/// a cache miss without re-running Attention/GDN or Router, delegating wave scheduling
+/// and pipelined final-wave CB handoff to `StreamingMoeEngine`.
+fn resolveStreamSpecMissLayer(
+    e: *Qwen4EngineImpl,
+    se: *stream_eng_mod.StreamingMoeEngine,
+    miss_li: i32,
+    lb: *const Q4LayerBufs,
+    cur_h_p: *?*anyopaque,
+    h_ping_p: *usize,
+    next_w: vc.BufSlice,
+    S_mlp: u32,
+    cb_out: *?*anyopaque,
+    enc_out: *?*anyopaque,
+    ec_out: *shim.EncoderCache,
+    prev_handle: *?streaming_mod.ActiveLayerHandle,
+) i32 {
+    const ind_dst = vc.bufPtr(u32, e.b_moe_indirect)[0..12];
+    const ind_src = vc.bufConstPtr(u32, se.b_indirect_saved)[0..12];
+    @memcpy(ind_dst, ind_src);
+
+    var active_ids: [256]u32 = undefined;
+    var active_weights: [256]u32 = undefined;
+    const n_active = collectQ4DecodeActiveExperts(e, &active_ids, &active_weights);
+
+    const next_h = e.b_h[h_ping_p.*];
+    h_ping_p.* ^= 1;
+    const hooks = Q4StreamHooks{
+        .e = e,
+        .lb = lb,
+        .cur_h = cur_h_p.*,
+        .next_h = next_h,
+        .next_w = next_w,
+        .S_mlp = S_mlp,
+        .use_decode_moe = true,
+        .is_prefill = false,
     };
-    ec_out.reset();
-    return 0;
-}
-
-fn updateSpecRunGate(ema: *f32, cooldown: *u8, hit_layers: usize, attempts: usize) void {
-    if (attempts == 0) return;
-    const avg_run: f32 = @as(f32, @floatFromInt(hit_layers)) / @as(f32, @floatFromInt(attempts));
-    ema.* = 0.70 * ema.* + 0.30 * avg_run;
-    if (ema.* < 4.5) {
-        cooldown.* = 8;
-    }
-}
-
-fn recordQ4SpecHitsRange(e: *Qwen4EngineImpl, st: *streaming_mod.StreamingMoeExecutor, from_li: i32, to_li_excl: i32) void {
-    const trace = vc.bufConstPtr(u8, e.b_stream_trace_cnt);
-    var li = from_li;
-    while (li < to_li_excl) : (li += 1) {
-        const off = @as(usize, @intCast(li)) * 256;
-        st.cache.recordSpeculativeHits(@intCast(li), trace[off .. off + 256]);
-    }
+    const rc = se.executeLayerWaves(
+        @intCast(miss_li),
+        active_ids[0..n_active],
+        active_weights[0..n_active],
+        .{},
+        &.{},
+        &.{},
+        false,
+        miss_li + 1 < e.num_layers,
+        cb_out,
+        enc_out,
+        ec_out,
+        prev_handle,
+        hooks,
+    );
+    if (rc == 0) cur_h_p.* = next_h;
+    return rc;
 }
 
 fn encodeQ4MoeSublayerStreaming(
@@ -3055,24 +2973,13 @@ fn encodeQ4MoeSublayerStreaming(
     is_prefill: bool,
     prev_handle: *?streaming_mod.ActiveLayerHandle,
 ) i32 {
-    const st: *streaming_mod.StreamingMoeExecutor = @ptrCast(@alignCast(e.streaming_moe.?));
+    const se = &e.stream_eng.?;
     const use_decode_moe = (S_mlp <= 8);
-    // `prefillBatchImpl` also services non-speculative `S=1` decode; distinguish real
-    // multi-token prefill from decode/verify. On warm tight caches (<60% model coverage,
-    // e.g. 8 GiB / 24 GB Mac tier), disable warm decode/verify lookahead to avoid LRFU
-    // thrashing; on roomy caches (>=60%, e.g. 12 GiB), allow multi-token high-confidence
-    // (`weight >= 2`, cap <= 8) lookahead during `S >= 4` verify overlapped with NVMe I/O.
     const is_multi_prefill = (is_prefill and S_mlp > 1);
-    const total_model_experts: usize = @as(usize, @intCast(e.num_layers)) * 256;
-    const roomy_cache = (st.cache.slots.len * 10 >= total_model_experts * 6);
-    const warm_high_conf_la = (!is_multi_prefill and st.cache.free_len == 0 and roomy_cache and S_mlp >= 4);
-    const has_lookahead = (e.streaming_lookahead and li + 1 < e.num_layers and (is_multi_prefill or st.cache.free_len > 0 or warm_high_conf_la));
+    const la_pol = se.lookaheadPolicy(@intCast(li), S_mlp, is_multi_prefill);
 
-    // 1. Compute layer `li` router logits and optional LES 2.0 `li+1` lookahead histogram
-    //    inside the current CB, then synchronize so CPU starts SSD `pread` immediately;
-    //    shared expert runs post-router overlapped with NVMe I/O.
     encodeRouterGemm(e, enc_p.*.?, ec, lb.router_w_t, e.b_router_logits, S_mlp, is_prefill);
-    if (has_lookahead) {
+    if (la_pol.enabled) {
         const next_lb = &e.layers[@intCast(li + 1)];
         encodeRouterGemm(e, enc_p.*.?, ec, next_lb.router_w_t, e.b_la_router_logits, S_mlp, is_prefill);
     }
@@ -3084,8 +2991,8 @@ fn encodeQ4MoeSublayerStreaming(
         } else {
             ce.runTg(e.p_router_topk8_pack_prefill, .{ e.b_router_logits, e.b_top_w, e.b_pf_work_exp, e.b_pf_work_off, e.b_pf_work_cnt, e.b_pf_pairs, S_mlp, e.b_moe_indirect, @as(u32, 16) }, .{ 1, 1, 1 }, .{ 256, 1, 1 });
         }
-        if (has_lookahead) {
-            ce.runTg(e.p_router_topk8_counts, .{ e.b_la_router_logits, e.b_la_counts, S_mlp }, .{ 1, 1, 1 }, .{ 256, 1, 1 });
+        if (la_pol.enabled) {
+            ce.runTg(e.p_router_topk8_counts, .{ e.b_la_router_logits, se.b_la_counts, S_mlp }, .{ 1, 1, 1 }, .{ 256, 1, 1 });
         }
     }
     mtl.dmlx_mtl_enc_end(enc_p.*);
@@ -3096,38 +3003,19 @@ fn encodeQ4MoeSublayerStreaming(
     }
     shim.release(cb_p);
 
-    // Previous layer's pipelined MoE executed on the same serial queue and is now complete;
-    // unpin its LRFU slots before acquiring slots for layer `li`.
     if (prev_handle.*) |*ph| {
-        st.endLayer(ph);
+        se.exec.endLayer(ph);
         prev_handle.* = null;
     }
 
-    // 2. Deduplicate active expert IDs with exact token hit weights and rank `li+1` lookahead counts.
     var active_ids: [256]u32 = undefined;
     var active_weights: [256]u32 = undefined;
     var n_active: usize = 0;
-    var exp_slot = [_]u16{0xFFFF} ** 256;
-    const ind = vc.bufConstPtr(u32, e.b_moe_indirect);
     if (use_decode_moe) {
-        const tot_u = @min(@as(usize, ind[1]) + @as(usize, ind[7]), 128);
-        const u_exp = vc.bufConstPtr(u32, e.b_u_experts);
-        const u_masks = vc.bufConstPtr(u32, e.b_u_masks);
-        for (0..tot_u) |i| {
-            const eid = u_exp[i];
-            if (eid < 256) {
-                const cnt: u32 = @max(@as(u32, @popCount(u_masks[i])), 1);
-                if (exp_slot[eid] == 0xFFFF) {
-                    exp_slot[eid] = @intCast(n_active);
-                    active_ids[n_active] = eid;
-                    active_weights[n_active] = cnt;
-                    n_active += 1;
-                } else {
-                    active_weights[exp_slot[eid]] += cnt;
-                }
-            }
-        }
+        n_active = collectQ4DecodeActiveExperts(e, &active_ids, &active_weights);
     } else {
+        var exp_slot = [_]u16{0xFFFF} ** 256;
+        const ind = vc.bufConstPtr(u32, e.b_moe_indirect);
         const n_qmv = @min(@as(usize, ind[7]), 256);
         const n_mma = @min(@as(usize, ind[1]), 256 + Q4_MAX_PREFILL);
         const w_exp = vc.bufConstPtr(u32, e.b_pf_work_exp);
@@ -3164,185 +3052,37 @@ fn encodeQ4MoeSublayerStreaming(
 
     var la_ranked: [256]u32 = undefined;
     var la_weights: [256]u32 = undefined;
-    var n_la_ranked: usize = 0;
-    if (has_lookahead) {
-        const la_counts = vc.bufConstPtr(u32, e.b_la_counts)[0..256];
-        n_la_ranked = streaming_mod.rankCountsDescendingWeighted(la_counts, &la_ranked, &la_weights);
-        if (warm_high_conf_la) {
-            // Retain only multi-token consensus predictions (weight >= 2) to eliminate
-            // single-draft-token false positives on warm speculative verify.
-            var keep: usize = 0;
-            while (keep < n_la_ranked and la_weights[keep] >= 2) : (keep += 1) {}
-            n_la_ranked = keep;
-        }
-    }
+    const n_la_ranked = se.rankLookahead(la_pol, &la_ranked, &la_weights);
 
-    // 3. Execute layer `li` routed experts in waves bounded by cache slot capacity,
-    //    overlapping resident hits + shared expert with SSD misses within each wave
-    //    and overlapping LES 2.0 `li+1` lookahead prefetch across the final wave + next Attn/GDN.
     const next_h = e.b_h[h_ping_p.*];
     h_ping_p.* ^= 1;
-    const slot_cap = st.cache.slots.len;
-    if (slot_cap == 0) return -1;
-    const wave_cap: usize = if (n_active <= slot_cap) @max(n_active, 1) else @min(slot_cap, @max(@as(usize, 8), slot_cap / 2));
-    const smap = vc.bufPtr(u32, e.b_stream_slot_map)[0..256];
-    const can_pipeline_next = (li + 1 < e.num_layers);
-
-    const encSh = struct {
-        fn run(eng: *Qwen4EngineImpl, enc_cur: *anyopaque, ec_cur: *shim.EncoderCache, lbuf: *const Q4LayerBufs, s: u32) void {
-            encQmmPrefill(eng, enc_cur, ec_cur, eng.b_mixed, 0, &lbuf.sh_gate_up, eng.b_sh_gu, s);
-            mtl.dmlx_mtl_enc_barrier(enc_cur);
-            vc.CmdEncoder.init(enc_cur, ec_cur).runTgB(eng.p_swiglu_sh, .{ eng.b_sh_gu, eng.b_sh_mid, s }, .{ 2, s, 1 }, .{ 256, 1, 1 });
-            encQmmPrefill(eng, enc_cur, ec_cur, eng.b_sh_mid, 0, &lbuf.sh_down, eng.b_sh_out, s);
-            mtl.dmlx_mtl_enc_barrier(enc_cur);
-        }
-    }.run;
-
-    if (n_active == 0) {
-        if (can_pipeline_next) {
-            cb_p.* = mtl.dmlx_mtl_cmdbuf_create(e.queue, 1) orelse return -1;
-            enc_p.* = mtl.dmlx_mtl_enc_compute(cb_p.*, 1) orelse {
-                shim.release(cb_p);
-                return -1;
-            };
-            ec.reset();
-            encSh(e, enc_p.*.?, ec, lb, S_mlp);
-            vc.CmdEncoder.init(enc_p.*.?, ec).runTgB(e.p_moe_hc_combine_rmsnorm, .{ cur_h_p.*, e.b_moe_d_out, e.b_top_w, e.b_sh_out, e.b_sh_gu, e.b_inj, next_w, next_h, e.b_normed, S_mlp }, .{ 1, 4, S_mlp }, .{ 256, 1, 1 });
-            cur_h_p.* = next_h;
-            return 0;
-        }
-        var cb_comb: ?*anyopaque = mtl.dmlx_mtl_cmdbuf_create(e.queue, 1) orelse return -1;
-        defer shim.release(&cb_comb);
-        var enc_comb: ?*anyopaque = mtl.dmlx_mtl_enc_compute(cb_comb, 1) orelse return -1;
-        var ec_comb = shim.EncoderCache{};
-        encSh(e, enc_comb.?, &ec_comb, lb, S_mlp);
-        vc.CmdEncoder.init(enc_comb.?, &ec_comb).runTgB(e.p_moe_hc_combine_rmsnorm, .{ cur_h_p.*, e.b_moe_d_out, e.b_top_w, e.b_sh_out, e.b_sh_gu, e.b_inj, next_w, next_h, e.b_normed, S_mlp }, .{ 1, 4, S_mlp }, .{ 256, 1, 1 });
-        mtl.dmlx_mtl_enc_end(enc_comb);
-        shim.release(&enc_comb);
-        if (mtl.dmlx_mtl_cmdbuf_commit_and_wait(cb_comb, "q4_stream_empty_comb") != 0) return -1;
-    } else {
-        var sh_encoded = false;
-        var w_off: usize = 0;
-        while (w_off < n_active) {
-            const w_end = @min(w_off + wave_cap, n_active);
-            const is_last_wave = (w_end == n_active);
-            const wave_ids = active_ids[w_off..w_end];
-            const wave_weights = active_weights[w_off..w_end];
-
-            var handle = st.beginLayerWeightedEx(@intCast(li), wave_ids, wave_weights, true) catch return -1;
-            var handle_owned = true;
-            defer if (handle_owned) st.endLayer(&handle);
-
-            // Enqueue next-layer lookahead prefetch bounded to the GPU compute window so
-            // active misses finish first and excess queued prefetches do not thrash LRFU.
-            if (is_last_wave and has_lookahead and n_la_ranked > 0) {
-                const pf_cap: usize = if (warm_high_conf_la)
-                    8
-                else if (!is_multi_prefill)
-                    (if (S_mlp == 1) 8 else 24)
-                else if (st.cache.free_len > 0)
-                    48
-                else if (S_mlp > 128)
-                    40
-                else
-                    24;
-                const pf_budget: usize = @min(n_la_ranked, @min(pf_cap, @max(@as(usize, 8), slot_cap / 2)));
-                _ = st.prefetchExpertsWeighted(@intCast(li + 1), la_ranked[0..n_la_ranked], la_weights[0..n_la_ranked], pf_budget, is_multi_prefill);
-            }
-
-            const overlap_missing = (handle.plan.missing_count > 0 and (handle.plan.resident_count > 0 or !sh_encoded));
-            if (overlap_missing) {
-                // Overlap GPU compute on resident hits + shared expert with async SSD pread on misses.
-                if (handle.plan.resident_count > 0) {
-                    @memset(smap, 0xFFFF_FFFF);
-                    for (0..handle.plan.resident_count) |ri| {
-                        const epos = handle.plan.resident_expert_pos[ri];
-                        smap[wave_ids[epos]] = @intCast(handle.plan.resident_slots[ri]);
-                    }
-                }
-                var cb_res: ?*anyopaque = mtl.dmlx_mtl_cmdbuf_create(e.queue, 1) orelse return -1;
-                var enc_res: ?*anyopaque = mtl.dmlx_mtl_enc_compute(cb_res, 1) orelse {
-                    shim.release(&cb_res);
-                    return -1;
-                };
-                var ec_res = shim.EncoderCache{};
-                if (!sh_encoded) {
-                    encSh(e, enc_res.?, &ec_res, lb, S_mlp);
-                    sh_encoded = true;
-                }
-                if (handle.plan.resident_count > 0) {
-                    encodeStreamMoeWave(e, enc_res.?, &ec_res, vc.bo(e.b_stream_slot_map, 0), use_decode_moe, is_prefill, S_mlp);
-                }
-                mtl.dmlx_mtl_enc_end(enc_res);
-                shim.release(&enc_res);
-                mtl.dmlx_mtl_cmdbuf_commit(cb_res);
-
-                const wait_res = st.waitMissing(&handle);
-                mtl.dmlx_mtl_cmdbuf_wait(cb_res);
-                const res_err = mtl.dmlx_mtl_cmdbuf_has_error(cb_res);
-                shim.release(&cb_res);
-                if (res_err != 0) return -1;
-                wait_res catch return -1;
-
-                @memset(smap, 0xFFFF_FFFF);
-                for (0..handle.plan.missing_count) |mi| {
-                    smap[handle.plan.missing_expert_ids[mi]] = @intCast(handle.plan.missing_slots[mi]);
-                }
-            } else {
-                st.waitMissing(&handle) catch return -1;
-                @memset(smap, 0xFFFF_FFFF);
-                for (0..handle.plan.total_count) |i| {
-                    smap[wave_ids[i]] = @intCast(handle.plan.slot_for_expert[i]);
-                }
-            }
-
-            // Pipeline layers [0..N-2]'s final wave directly into the next layer's command buffer
-            // (`MoE(L) + HC_Combine(L) + Attn/GDN(L+1) + Router(L+1)`), halving GPU-CPU syncs
-            // while keeping layer N-1 synchronous for `skip_argmax`/`pending_cb` safety.
-            if (is_last_wave and can_pipeline_next and slot_cap >= wave_ids.len + 16) {
-                cb_p.* = mtl.dmlx_mtl_cmdbuf_create(e.queue, 1) orelse return -1;
-                enc_p.* = mtl.dmlx_mtl_enc_compute(cb_p.*, 1) orelse {
-                    shim.release(cb_p);
-                    return -1;
-                };
-                ec.reset();
-                if (!sh_encoded) {
-                    encSh(e, enc_p.*.?, ec, lb, S_mlp);
-                    sh_encoded = true;
-                }
-                encodeStreamMoeWave(e, enc_p.*.?, ec, vc.bo(e.b_stream_slot_map, 0), use_decode_moe, is_prefill, S_mlp);
-                vc.CmdEncoder.init(enc_p.*.?, ec).runTgB(e.p_moe_hc_combine_rmsnorm, .{ cur_h_p.*, e.b_moe_d_out, e.b_top_w, e.b_sh_out, e.b_sh_gu, e.b_inj, next_w, next_h, e.b_normed, S_mlp }, .{ 1, 4, S_mlp }, .{ 256, 1, 1 });
-                cur_h_p.* = next_h;
-                prev_handle.* = handle;
-                handle_owned = false;
-                return 0;
-            }
-
-            var cb_moe: ?*anyopaque = mtl.dmlx_mtl_cmdbuf_create(e.queue, 1) orelse return -1;
-            defer shim.release(&cb_moe);
-            var enc_moe: ?*anyopaque = mtl.dmlx_mtl_enc_compute(cb_moe, 1) orelse return -1;
-            var ec_moe = shim.EncoderCache{};
-            if (!sh_encoded) {
-                encSh(e, enc_moe.?, &ec_moe, lb, S_mlp);
-                sh_encoded = true;
-            }
-            encodeStreamMoeWave(e, enc_moe.?, &ec_moe, vc.bo(e.b_stream_slot_map, 0), use_decode_moe, is_prefill, S_mlp);
-            if (is_last_wave) {
-                vc.CmdEncoder.init(enc_moe.?, &ec_moe).runTgB(e.p_moe_hc_combine_rmsnorm, .{ cur_h_p.*, e.b_moe_d_out, e.b_top_w, e.b_sh_out, e.b_sh_gu, e.b_inj, next_w, next_h, e.b_normed, S_mlp }, .{ 1, 4, S_mlp }, .{ 256, 1, 1 });
-            }
-            mtl.dmlx_mtl_enc_end(enc_moe);
-            shim.release(&enc_moe);
-            if (mtl.dmlx_mtl_cmdbuf_commit_and_wait(cb_moe, "q4_stream_moe") != 0) return -1;
-
-            w_off = w_end;
-        }
-    }
-
-    cur_h_p.* = next_h;
-    cb_p.* = mtl.dmlx_mtl_cmdbuf_create(e.queue, 1) orelse return -1;
-    enc_p.* = mtl.dmlx_mtl_enc_compute(cb_p.*, 1) orelse return -1;
-    ec.reset();
-    return 0;
+    const hooks = Q4StreamHooks{
+        .e = e,
+        .lb = lb,
+        .cur_h = cur_h_p.*,
+        .next_h = next_h,
+        .next_w = next_w,
+        .S_mlp = S_mlp,
+        .use_decode_moe = use_decode_moe,
+        .is_prefill = is_prefill,
+    };
+    const rc = se.executeLayerWaves(
+        @intCast(li),
+        active_ids[0..n_active],
+        active_weights[0..n_active],
+        la_pol,
+        la_ranked[0..n_la_ranked],
+        la_weights[0..n_la_ranked],
+        is_multi_prefill,
+        li + 1 < e.num_layers,
+        cb_p,
+        enc_p,
+        ec,
+        prev_handle,
+        hooks,
+    );
+    if (rc == 0) cur_h_p.* = next_h;
+    return rc;
 }
 
 fn encodeQ4MoeSublayer(
@@ -3366,7 +3106,7 @@ fn encodeQ4MoeSublayer(
     p_moe_dn: *f64,
     prev_stream_handle: *?streaming_mod.ActiveLayerHandle,
 ) i32 {
-    if (e.streaming_moe != null) {
+    if (e.stream_eng != null) {
         return encodeQ4MoeSublayerStreaming(e, li, cb_p, enc_p, ec, lb, cur_h_p, h_ping_p, next_w, S_mlp, is_prefill, prev_stream_handle);
     }
 
@@ -3788,14 +3528,13 @@ fn verifyTreeBatchImpl(
     const t0 = vc.nowMs();
     var prev_stream_handle: ?streaming_mod.ActiveLayerHandle = null;
     defer if (prev_stream_handle) |*ph| {
-        if (e.streaming_moe) |raw_st| {
+        if (e.stream_eng) |*se| {
             q4DrainQueue(e);
-            const st: *streaming_mod.StreamingMoeExecutor = @ptrCast(@alignCast(raw_st));
-            st.endLayer(ph);
+            se.exec.endLayer(ph);
         }
     };
     var gdn_loop_entered = false;
-    defer if (gdn_loop_entered and e.streaming_moe != null) {
+    defer if (gdn_loop_entered and e.stream_eng != null) {
         for (0..Q4_MAX_SLOTS) |d| {
             if (def_consumed[d]) {
                 e.deferred_gdn[d].valid = false;
@@ -3841,25 +3580,15 @@ fn verifyTreeBatchImpl(
         }
     }
 
-    var spec_active = blk_spec: {
-        const raw_st = e.streaming_moe orelse break :blk_spec false;
-        if (e.p_router_topk8_pack_stream_spec == null or e.b_stream_resident_map == null) break :blk_spec false;
-        if (S > 8 or do_prof or any_qsa_active) break :blk_spec false;
-        if (use_paged_kv and e.paged_kv.?.mode == .tiered_nvme) break :blk_spec false;
-        if (e.spec_cooldown_tree > 0) {
-            e.spec_cooldown_tree -= 1;
-            break :blk_spec false;
-        }
-        const st: *streaming_mod.StreamingMoeExecutor = @ptrCast(@alignCast(raw_st));
-        st.reapPrefetchCancelQueued();
-        break :blk_spec (st.cache.free_len == 0);
-    };
-    var seg_start_li: i32 = e.start_layer;
-    var spec_committed = false;
-    var spec_misses: usize = 0;
-    var consec_spec_misses: usize = 0;
-    var spec_attempts: usize = 0;
-    var spec_hit_layers: usize = 0;
+    var spec_sess = if (e.stream_eng) |*se|
+        se.beginSpecSession(
+            S,
+            e.p_router_topk8_pack_stream_spec != null and S <= 8 and !do_prof and !any_qsa_active and
+                !(use_paged_kv and e.paged_kv.?.mode == .tiered_nvme),
+            @intCast(e.start_layer),
+        )
+    else
+        stream_eng_mod.StreamingMoeEngine.SpecSession{ .seg_start_li = @intCast(e.start_layer) };
     var layer_cur_h: [Q4_MAX_LAYERS]?*anyopaque = undefined;
     var layer_h_ping: [Q4_MAX_LAYERS]usize = undefined;
     var layer_gi_after: [Q4_MAX_LAYERS]usize = undefined;
@@ -3869,15 +3598,15 @@ fn verifyTreeBatchImpl(
     gdn_loop_entered = true;
 
     while (true) {
-        if (spec_active) {
-            mtl.dmlx_mtl_enc_set_indirect_gate(enc, e.b_stream_gate_args, Q4_SPEC_MAX_GATES);
+        if (spec_sess.active) {
+            e.stream_eng.?.beginSpecEncode(enc.?);
         }
-        if (seg_start_li == e.start_layer) {
+        if (spec_sess.seg_start_li == @as(usize, @intCast(e.start_layer))) {
             encodeQ4TileEmbed(e, enc.?, &ec, cur_h, S);
             profStage(e, do_prof, &p_hc, &cb, &enc, &ec);
         }
 
-        var li: i32 = seg_start_li;
+        var li: i32 = @intCast(spec_sess.seg_start_li);
         while (li < e.num_layers) : (li += 1) {
             const lb = &e.layers[@intCast(li)];
 
@@ -3925,7 +3654,7 @@ fn verifyTreeBatchImpl(
             }
 
             if (li == e.ple_layer) {
-                if (any_ple_cb and !spec_active) {
+                if (any_ple_cb and !spec_sess.active) {
                     if (ple_pending) {
                         ple_pending = false;
                         if (e.ple_worker.wait() != 0) {
@@ -4110,7 +3839,7 @@ fn verifyTreeBatchImpl(
             profStage(e, do_prof, &p_hc, &cb, &enc, &ec);
 
             const next_w = if (li + 1 < e.num_layers) e.layers[@intCast(li + 1)].attn_hc.hc_norm else e.final_mixer.hc_norm;
-            if (spec_active) {
+            if (spec_sess.active) {
                 const li_u: usize = @intCast(li);
                 layer_cur_h[li_u] = cur_h;
                 layer_h_ping[li_u] = h_ping;
@@ -4145,58 +3874,36 @@ fn verifyTreeBatchImpl(
             }
         }
 
-        if (!spec_active) break;
+        if (!spec_sess.active) break;
 
-        if (mtl.dmlx_mtl_enc_indirect_gate_overflowed() != 0) return -1;
-        const spec_status = vc.bufPtr(u32, e.b_stream_spec_status);
-        spec_status[0] = 0xFFFF_FFFF;
-        spec_status[1] = mtl.dmlx_mtl_enc_get_indirect_gate_cursor();
-        mtl.dmlx_mtl_enc_end(enc);
-        shim.release(&enc);
-        if (ple_pending) {
-            ple_pending = false;
-            if (e.ple_worker.wait() != 0) return -1;
-        }
+        const se = &e.stream_eng.?;
         const spec_tag: [*:0]const u8 = if (single_mode) "q4_stream_spec_verify" else "q4_stream_spec_verify_batch";
-        if (mtl.dmlx_mtl_cmdbuf_commit_and_wait(cb, spec_tag) != 0) return -1;
-        shim.release(&cb);
-
-        const st: *streaming_mod.StreamingMoeExecutor = @ptrCast(@alignCast(e.streaming_moe.?));
-        if (prev_stream_handle) |*ph| {
-            st.endLayer(ph);
-            prev_stream_handle = null;
-        }
-        spec_attempts += 1;
-        const miss_raw = spec_status[0];
-        if (miss_raw == 0xFFFF_FFFF) {
-            spec_hit_layers += @intCast(e.num_layers - seg_start_li);
-            recordQ4SpecHitsRange(e, st, seg_start_li, e.num_layers);
-            updateSpecRunGate(&e.spec_ema_tree, &e.spec_cooldown_tree, spec_hit_layers, spec_attempts);
-            if (deferred_cb) {
-                cb = mtl.dmlx_mtl_cmdbuf_create(e.queue, 1) orelse return -1;
-                enc = mtl.dmlx_mtl_enc_compute(cb, 1) orelse return -1;
-            }
-            spec_committed = true;
-            break;
-        }
-        if (miss_raw >= @as(u32, @intCast(e.num_layers))) return -1;
-        const miss_i: i32 = @intCast(miss_raw);
-        spec_hit_layers += @intCast(miss_i - seg_start_li);
-        recordQ4SpecHitsRange(e, st, seg_start_li, miss_i);
-
-        cur_h = layer_cur_h[miss_raw];
-        h_ping = layer_h_ping[miss_raw];
-        gi = layer_gi_after[miss_raw];
-        fi = layer_fi_after[miss_raw];
-        const miss_next_w = if (miss_i + 1 < e.num_layers) e.layers[@intCast(miss_i + 1)].attn_hc.hc_norm else e.final_mixer.hc_norm;
-        if (resolveStreamSpecMissLayer(e, st, miss_i, &e.layers[miss_raw], &cur_h, &h_ping, miss_next_w, S, &cb, &enc, &ec, &prev_stream_handle) != 0) return -1;
-
-        consec_spec_misses = if (miss_i == seg_start_li) consec_spec_misses + 1 else 0;
-        spec_misses += 1;
-        seg_start_li = miss_i + 1;
-        if (seg_start_li >= e.num_layers or consec_spec_misses >= 2 or spec_misses >= 8) {
-            updateSpecRunGate(&e.spec_ema_tree, &e.spec_cooldown_tree, spec_hit_layers, spec_attempts);
-            spec_active = false;
+        const outcome = se.finishSpecSegment(
+            &spec_sess,
+            &cb,
+            &enc,
+            spec_tag,
+            &prev_stream_handle,
+            Q4PleWaiter{ .e = e, .pending = &ple_pending },
+        ) catch return -1;
+        switch (outcome) {
+            .all_hit => {
+                if (deferred_cb) {
+                    cb = mtl.dmlx_mtl_cmdbuf_create(e.queue, 1) orelse return -1;
+                    enc = mtl.dmlx_mtl_enc_compute(cb, 1) orelse return -1;
+                }
+                break;
+            },
+            .miss => |miss_raw| {
+                const miss_i: i32 = @intCast(miss_raw);
+                cur_h = layer_cur_h[miss_raw];
+                h_ping = layer_h_ping[miss_raw];
+                gi = layer_gi_after[miss_raw];
+                fi = layer_fi_after[miss_raw];
+                const miss_next_w = if (miss_i + 1 < e.num_layers) e.layers[miss_raw + 1].attn_hc.hc_norm else e.final_mixer.hc_norm;
+                if (resolveStreamSpecMissLayer(e, se, miss_i, &e.layers[miss_raw], &cur_h, &h_ping, miss_next_w, S, &cb, &enc, &ec, &prev_stream_handle) != 0) return -1;
+                se.advanceAfterSpecMiss(&spec_sess, miss_raw);
+            },
         }
     }
 
@@ -4231,7 +3938,7 @@ fn verifyTreeBatchImpl(
                 e.pending_full_kv_cap[fi_s] = inputs[0].full_states[fi_s].kv_cap;
             }
         }
-    } else if (!spec_committed) {
+    } else if (!spec_sess.committed) {
         mtl.dmlx_mtl_enc_end(enc);
         shim.release(&enc);
         const tag: [*:0]const u8 = if (single_mode) "qwen4_verify_tree" else "qwen4_verify_tree_batch";
@@ -4247,7 +3954,7 @@ fn verifyTreeBatchImpl(
 
     // When `deferred_cb` holds the unsubmitted CB for `sampleLmHeadImpl`, avoid
     // recording CPU-only encoding time (~1-2 ms) as GPU latency.
-    out.gpu_ms = if (deferred_cb and !spec_committed) 0.0 else (vc.nowMs() - t0);
+    out.gpu_ms = if (deferred_cb and !spec_sess.committed) 0.0 else (vc.nowMs() - t0);
     gdn_loop_entered = false;
     for (0..Q4_MAX_SLOTS) |d| {
         if (def_consumed[d]) {
@@ -5085,10 +4792,9 @@ fn prefillBatchImpl(
     const t0 = vc.nowMs();
     var prev_stream_handle: ?streaming_mod.ActiveLayerHandle = null;
     defer if (prev_stream_handle) |*ph| {
-        if (e.streaming_moe) |raw_st| {
+        if (e.stream_eng) |*se| {
             q4DrainQueue(e);
-            const st: *streaming_mod.StreamingMoeExecutor = @ptrCast(@alignCast(raw_st));
-            st.endLayer(ph);
+            se.exec.endLayer(ph);
         }
     };
     var used_qsa_btopk = [_]i32{0} ** Q4_MAX_FULL;
@@ -5107,7 +4813,7 @@ fn prefillBatchImpl(
         e.ane_qkvz != null and e.p_ane_unpack_bf16 != null and q4_ane_mod.qwen4_ane_failed(e.ane_qkvz) == 0);
     const use_ane_out = (single_mode and !do_prof and S >= q4_ane_mod.min_rows and S <= q4_ane_mod.max_rows and
         e.ane_out != null and e.p_ane_unpack_bf16 != null and q4_ane_mod.qwen4_ane_failed(e.ane_out) == 0);
-    const use_ane_sh = (e.streaming_moe == null and single_mode and !do_prof and S >= q4_ane_mod.min_rows and S <= q4_ane_mod.max_rows and
+    const use_ane_sh = (e.stream_eng == null and single_mode and !do_prof and S >= q4_ane_mod.min_rows and S <= q4_ane_mod.max_rows and
         e.ane_sh != null and e.p_ane_unpack_bf16 != null and q4_ane_mod.qwen4_ane_sh_failed(e.ane_sh) == 0);
 
     if (use_ane_qkvz and q4_ane_mod.qwen4_ane_prepare(e.ane_qkvz, e.start_layer, e.start_layer & 1, cb) != 0) return failPrefillDrain(e, &ple_pending, &enc, &cb);
@@ -5132,54 +4838,45 @@ fn prefillBatchImpl(
     var gi: usize = 0;
     var fi: usize = 0;
 
-    var spec_active = blk_pf_spec: {
-        const raw_st = e.streaming_moe orelse break :blk_pf_spec false;
-        if (e.p_router_topk8_pack_stream_spec == null or e.b_stream_resident_map == null) break :blk_pf_spec false;
-        if (!single_mode or S != 1 or do_prof or inputs[0].compute_logits == 0) break :blk_pf_spec false;
-        if (use_ane_qkvz or use_ane_out or use_ane_sh) break :blk_pf_spec false;
-        if (slot_is_paged[0] and e.paged_kv.?.mode == .tiered_nvme) break :blk_pf_spec false;
+    const pf_spec_eligible = blk_pf_elig: {
+        if (e.p_router_topk8_pack_stream_spec == null) break :blk_pf_elig false;
+        if (!single_mode or S != 1 or do_prof or inputs[0].compute_logits == 0) break :blk_pf_elig false;
+        if (use_ane_qkvz or use_ane_out or use_ane_sh) break :blk_pf_elig false;
+        if (slot_is_paged[0] and e.paged_kv.?.mode == .tiered_nvme) break :blk_pf_elig false;
         if (nf > 0) {
             const ps: usize = if (slot_is_paged[0]) slot_paged_id[0] else 0;
             const qsa_cap_i: i32 = @intCast(e.qsa_slots[ps].block_cap);
             for (0..nf) |fi_q| {
                 const fs_q = &inputs[0].full_states[fi_q];
-                if (slot_is_paged[0] and (((@as(u32, @intCast(fs_q.old_kv_len)) & 15) + 1) >= 16)) break :blk_pf_spec false;
+                if (slot_is_paged[0] and (((@as(u32, @intCast(fs_q.old_kv_len)) & 15) + 1) >= 16)) break :blk_pf_elig false;
                 if (fs_q.qsa_n_complete > fs_q.qsa_block_topk and fs_q.qsa_n_complete <= qsa_cap_i and
-                    fs_q.qsa_block_topk > 0 and fs_q.qsa_block_topk <= 512) break :blk_pf_spec false;
+                    fs_q.qsa_block_topk > 0 and fs_q.qsa_block_topk <= 512) break :blk_pf_elig false;
             }
         }
-        if (e.spec_cooldown_dec1 > 0) {
-            e.spec_cooldown_dec1 -= 1;
-            break :blk_pf_spec false;
-        }
-        const st: *streaming_mod.StreamingMoeExecutor = @ptrCast(@alignCast(raw_st));
-        st.reapPrefetchCancelQueued();
-        break :blk_pf_spec (st.cache.free_len == 0);
+        break :blk_pf_elig true;
     };
-    var seg_start_li: i32 = e.start_layer;
-    var spec_committed = false;
-    var spec_misses: usize = 0;
-    var consec_spec_misses: usize = 0;
-    var spec_attempts: usize = 0;
-    var spec_hit_layers: usize = 0;
+    var spec_sess = if (e.stream_eng) |*se|
+        se.beginSpecSession(S, pf_spec_eligible, @intCast(e.start_layer))
+    else
+        stream_eng_mod.StreamingMoeEngine.SpecSession{ .seg_start_li = @intCast(e.start_layer) };
     var layer_cur_h: [Q4_MAX_LAYERS]?*anyopaque = undefined;
     var layer_h_ping: [Q4_MAX_LAYERS]usize = undefined;
     var layer_gi_after: [Q4_MAX_LAYERS]usize = undefined;
     var layer_fi_after: [Q4_MAX_LAYERS]usize = undefined;
 
     while (true) {
-        if (spec_active) {
-            mtl.dmlx_mtl_enc_set_indirect_gate(enc, e.b_stream_gate_args, Q4_SPEC_MAX_GATES);
+        if (spec_sess.active) {
+            e.stream_eng.?.beginSpecEncode(enc.?);
         }
-        if (seg_start_li == e.start_layer) {
+        if (spec_sess.seg_start_li == @as(usize, @intCast(e.start_layer))) {
             encodeQ4TileEmbed(e, enc.?, &ec, cur_h, S);
         }
 
-        var li: i32 = seg_start_li;
+        var li: i32 = @intCast(spec_sess.seg_start_li);
         while (li < e.num_layers) : (li += 1) {
             const lb = &e.layers[@intCast(li)];
 
-            const split_cb = if (spec_active) false else if (single_mode) (S == 1 and !do_prof and (li == 12 or li == 26)) else (li == 16);
+            const split_cb = if (spec_sess.active) false else if (single_mode) (S == 1 and !do_prof and (li == 12 or li == 26)) else (li == 16);
             if (split_cb) {
                 if (!single_mode and ple_pending) {
                     ple_pending = false;
@@ -5195,7 +4892,7 @@ fn prefillBatchImpl(
             }
 
             if (li == e.ple_layer) {
-                if (!spec_active and (ple_pending or (!single_mode and any_ple_cb))) {
+                if (!spec_sess.active and (ple_pending or (!single_mode and any_ple_cb))) {
                     mtl.dmlx_mtl_enc_end(enc);
                     shim.release(&enc);
                     mtl.dmlx_mtl_cmdbuf_commit(cb);
@@ -5516,7 +5213,7 @@ fn prefillBatchImpl(
 
             const layer_ane_sh = (!final_last_only and use_ane_sh and q4_ane_mod.qwen4_ane_sh_failed(e.ane_sh) == 0);
             const next_w = if (li + 1 < e.num_layers) e.layers[@intCast(li + 1)].attn_hc.hc_norm else e.final_mixer.hc_norm;
-            if (spec_active) {
+            if (spec_sess.active) {
                 const li_u: usize = @intCast(li);
                 layer_cur_h[li_u] = cur_h;
                 layer_h_ping[li_u] = h_ping;
@@ -5530,7 +5227,7 @@ fn prefillBatchImpl(
             }
         }
 
-        if (!spec_active) break;
+        if (!spec_sess.active) break;
 
         const inp0_spec = &inputs[0];
         if (capture_taps or inp0_spec.compute_logits != 0) {
@@ -5544,51 +5241,27 @@ fn prefillBatchImpl(
             vc.CmdEncoder.init(enc.?, &ec).runTg(e.p_lm_logits, .{ vc.bo(e.b_mixed, 0), &e.lm_head, e.b_pf_logits, @as(u32, 1), V }, .{ 1, (V + 63) >> 6, 1 }, .{ 128, 1, 1 });
         }
 
-        if (mtl.dmlx_mtl_enc_indirect_gate_overflowed() != 0) return failPrefillDrain(e, &ple_pending, &enc, &cb);
-        const spec_status = vc.bufPtr(u32, e.b_stream_spec_status);
-        spec_status[0] = 0xFFFF_FFFF;
-        spec_status[1] = mtl.dmlx_mtl_enc_get_indirect_gate_cursor();
-        mtl.dmlx_mtl_enc_end(enc);
-        shim.release(&enc);
-        if (ple_pending) {
-            ple_pending = false;
-            if (e.ple_worker.wait() != 0) return failPrefillDrain(e, &ple_pending, &enc, &cb);
-        }
-        if (mtl.dmlx_mtl_cmdbuf_commit_and_wait(cb, "q4_stream_spec_decode1") != 0) return -1;
-        shim.release(&cb);
-
-        const st: *streaming_mod.StreamingMoeExecutor = @ptrCast(@alignCast(e.streaming_moe.?));
-        if (prev_stream_handle) |*ph| {
-            st.endLayer(ph);
-            prev_stream_handle = null;
-        }
-        spec_attempts += 1;
-        const miss_raw = spec_status[0];
-        if (miss_raw == 0xFFFF_FFFF) {
-            spec_hit_layers += @intCast(e.num_layers - seg_start_li);
-            recordQ4SpecHitsRange(e, st, seg_start_li, e.num_layers);
-            updateSpecRunGate(&e.spec_ema_dec1, &e.spec_cooldown_dec1, spec_hit_layers, spec_attempts);
-            spec_committed = true;
-            break;
-        }
-        if (miss_raw >= @as(u32, @intCast(e.num_layers))) return -1;
-        const miss_i: i32 = @intCast(miss_raw);
-        spec_hit_layers += @intCast(miss_i - seg_start_li);
-        recordQ4SpecHitsRange(e, st, seg_start_li, miss_i);
-
-        cur_h = layer_cur_h[miss_raw];
-        h_ping = layer_h_ping[miss_raw];
-        gi = layer_gi_after[miss_raw];
-        fi = layer_fi_after[miss_raw];
-        const miss_next_w = if (miss_i + 1 < e.num_layers) e.layers[@intCast(miss_i + 1)].attn_hc.hc_norm else e.final_mixer.hc_norm;
-        if (resolveStreamSpecMissLayer(e, st, miss_i, &e.layers[miss_raw], &cur_h, &h_ping, miss_next_w, 1, &cb, &enc, &ec, &prev_stream_handle) != 0) return -1;
-
-        consec_spec_misses = if (miss_i == seg_start_li) consec_spec_misses + 1 else 0;
-        spec_misses += 1;
-        seg_start_li = miss_i + 1;
-        if (seg_start_li >= e.num_layers or consec_spec_misses >= 2 or spec_misses >= 8) {
-            updateSpecRunGate(&e.spec_ema_dec1, &e.spec_cooldown_dec1, spec_hit_layers, spec_attempts);
-            spec_active = false;
+        const se = &e.stream_eng.?;
+        const outcome = se.finishSpecSegment(
+            &spec_sess,
+            &cb,
+            &enc,
+            "q4_stream_spec_decode1",
+            &prev_stream_handle,
+            Q4PleWaiter{ .e = e, .pending = &ple_pending },
+        ) catch return failPrefillDrain(e, &ple_pending, &enc, &cb);
+        switch (outcome) {
+            .all_hit => break,
+            .miss => |miss_raw| {
+                const miss_i: i32 = @intCast(miss_raw);
+                cur_h = layer_cur_h[miss_raw];
+                h_ping = layer_h_ping[miss_raw];
+                gi = layer_gi_after[miss_raw];
+                fi = layer_fi_after[miss_raw];
+                const miss_next_w = if (miss_i + 1 < e.num_layers) e.layers[miss_raw + 1].attn_hc.hc_norm else e.final_mixer.hc_norm;
+                if (resolveStreamSpecMissLayer(e, se, miss_i, &e.layers[miss_raw], &cur_h, &h_ping, miss_next_w, 1, &cb, &enc, &ec, &prev_stream_handle) != 0) return -1;
+                se.advanceAfterSpecMiss(&spec_sess, miss_raw);
+            },
         }
     }
 
@@ -5597,7 +5270,7 @@ fn prefillBatchImpl(
         const out = out_single.?;
         const S_final: u32 = if (final_last_only) 1 else S;
         const last_row_off: usize = if (final_last_only) 0 else (@as(usize, S - 1) * 2048 * 2);
-        if (!spec_committed) {
+        if (!spec_sess.committed) {
             if (capture_taps or inp0.compute_logits != 0) {
                 encHcFromNormed(e, enc.?, &ec, &e.final_mixer, S_final);
             }
@@ -5617,10 +5290,7 @@ fn prefillBatchImpl(
             shim.release(&enc);
             if (mtl.dmlx_mtl_cmdbuf_commit_and_wait(cb, "qwen4_prefill") != 0) return -1;
             if (prev_stream_handle) |*ph| {
-                if (e.streaming_moe) |raw_st| {
-                    const st: *streaming_mod.StreamingMoeExecutor = @ptrCast(@alignCast(raw_st));
-                    st.endLayer(ph);
-                }
+                if (e.stream_eng) |*se| se.exec.endLayer(ph);
                 prev_stream_handle = null;
             }
         }
@@ -5682,10 +5352,7 @@ fn prefillBatchImpl(
         shim.release(&enc);
         if (mtl.dmlx_mtl_cmdbuf_commit_and_wait(cb, "qwen4_prefill_batch") != 0) return -1;
         if (prev_stream_handle) |*ph| {
-            if (e.streaming_moe) |raw_st| {
-                const st: *streaming_mod.StreamingMoeExecutor = @ptrCast(@alignCast(raw_st));
-                st.endLayer(ph);
-            }
+            if (e.stream_eng) |*se| se.exec.endLayer(ph);
             prev_stream_handle = null;
         }
         if (use_paged_kv and nf > 0) {

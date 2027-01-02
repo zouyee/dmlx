@@ -1331,19 +1331,9 @@ pub const Qwen4NativeRunner = struct {
         return self.stepSpeculativeImpl(anchor_tok, params, out_tokens);
     }
 
-    /// Cap speculative draft width under StreamingMoE when LRFU cache covers <85% of
-    /// routed experts: trimming low-probability tail draft nodes (7 -> 5) reduces unique
-    /// active experts per layer (~45 -> ~32), avoiding super-linear NVMe miss amplification
-    /// while preserving lossless target distribution. Override via DMLX_STREAMING_MOE_MAX_DRAFT.
     fn effectiveStreamingDraftCap(self: *const Qwen4NativeRunner, base_max: usize) usize {
         const st = self.streaming_moe orelse return base_max;
-        if (std.c.getenv("DMLX_STREAMING_MOE_MAX_DRAFT")) |raw| {
-            const parsed = std.fmt.parseInt(usize, std.mem.span(raw), 10) catch 0;
-            if (parsed >= 1 and parsed <= 7) return @min(base_max, parsed);
-        }
-        const total_experts: usize = self.weights.layers.len * 256;
-        if (total_experts == 0 or st.cache.slots.len * 100 >= total_experts * 85) return base_max;
-        return @min(base_max, 5);
+        return expert_residency.recommendSpecDraftCap(st.cache.slots.len, self.weights.layers.len * 256, base_max);
     }
 
     fn stepSpeculativeImpl(

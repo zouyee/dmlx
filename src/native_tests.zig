@@ -47,6 +47,7 @@ test {
     _ = @import("models/common/expert_residency.zig");
     _ = @import("models/common/lrfu_expert_cache.zig");
     _ = @import("models/common/streaming_moe.zig");
+    _ = @import("metal_infer/streaming_moe_engine.zig");
     _ = @import("models/common/prefix_slot_table.zig");
     _ = @import("models/common/state_slab.zig");
     _ = @import("models/common/state_cache.zig");

@@ -2325,3 +2325,66 @@ kernel void dmlx_commit_conv_batch_f32_bf16_gpu(
     dmlx_commit_conv_batch_impl<float, bfloat16_t>(conv_slab, tape_slab, acc_path, descs, row_off, acc_meta[0], gid);
 }
 #endif
+
+// Shared zero-replay StreamingMoE abort helper: records first missing layer and zeroes
+// all downstream indirect gate slots [gate_after .. total_slots) in parallel.
+static inline void dmlx_stream_gate_abort(
+    device uint* gate_args,
+    device uint* spec_status,
+    uint layer,
+    uint gate_after,
+    uint tid,
+    uint n_threads
+) {
+    if (tid == 0u) spec_status[0] = layer;
+    const uint total_slots = spec_status[1];
+    const uint start_u = gate_after * 3u;
+    const uint end_u = total_slots * 3u;
+    for (uint i = start_u + tid; i < end_u; i += n_threads) {
+        gate_args[i] = 0u;
+    }
+}
+
+// Shared lookahead top-K histogram counter for FP32 or BF16 router logits
+// (supports E <= 256, K <= 8 with 256-thread TG = 8 simdgroups).
+template <typename LogitT, uint E, uint K>
+static inline void dmlx_router_topk_counts_impl(
+    const device LogitT* logits,
+    device uint* out_counts,
+    threadgroup atomic_uint* tg_acnt,
+    uint S,
+    uint tid
+) {
+    const uint sg = tid >> 5u;
+    const uint lane = tid & 31u;
+    constexpr uint PER_LANE = (E + 31u) >> 5u;
+    if (tid < E) atomic_store_explicit(&tg_acnt[tid], 0u, memory_order_relaxed);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint s = sg; s < S; s += 8u) {
+        float vals[PER_LANE];
+        uint idxs[PER_LANE];
+        for (uint i = 0u; i < PER_LANE; ++i) {
+            const uint idx = lane + i * 32u;
+            vals[i] = (idx < E) ? float(logits[(size_t)s * E + idx]) : -1e38f;
+            idxs[i] = idx;
+        }
+        uint top_i[K];
+        for (uint k = 0u; k < K; ++k) {
+            float lmax = -1e38f;
+            uint lpos = 0u;
+            for (uint i = 0u; i < PER_LANE; ++i) {
+                if (vals[i] > lmax) { lmax = vals[i]; lpos = i; }
+            }
+            const float gmax = simd_max(lmax);
+            const uint winner = simd_min((lmax == gmax) ? idxs[lpos] : 0xFFFFFFFFu);
+            top_i[k] = winner;
+            if (idxs[lpos] == winner) vals[lpos] = -1e38f;
+        }
+        if (lane < K && top_i[lane] < E) {
+            atomic_fetch_add_explicit(&tg_acnt[top_i[lane]], 1u, memory_order_relaxed);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid < E) out_counts[tid] = atomic_load_explicit(&tg_acnt[tid], memory_order_relaxed);
+}

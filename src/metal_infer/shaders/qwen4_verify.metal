@@ -2223,19 +2223,13 @@ kernel void q4_router_topk8_pack_stream_spec(
         }
     } else {
         if (tid == 0u) {
-            spec_status[0] = layer;
             indirect_saved[0] = 16u; indirect_saved[1] = tg_mma_tot; indirect_saved[2] = 1u;
             indirect_saved[3] = 32u; indirect_saved[4] = tg_mma_tot; indirect_saved[5] = 1u;
             indirect_saved[6] = 32u; indirect_saved[7] = tg_qmv_tot; indirect_saved[8] = 1u;
             indirect_saved[9] = 64u; indirect_saved[10] = tg_qmv_tot; indirect_saved[11] = 1u;
             for (uint i = 0u; i < 12u; ++i) indirect_args[i] = 0u;
         }
-        const uint total_slots = spec_status[1];
-        const uint start_u = gate_after * 3u;
-        const uint end_u = total_slots * 3u;
-        for (uint i = start_u + tid; i < end_u; i += 256u) {
-            gate_args[i] = 0u;
-        }
+        dmlx_stream_gate_abort(gate_args, spec_status, layer, gate_after, tid, 256u);
     }
 }
 
@@ -2624,38 +2618,8 @@ kernel void q4_router_topk8_counts(
     constant uint& S [[buffer(2)]],
     uint tid [[thread_position_in_threadgroup]])
 {
-    const uint sg = tid >> 5u;
-    const uint lane = tid & 31u;
     threadgroup atomic_uint tg_acnt[256];
-    atomic_store_explicit(&tg_acnt[tid], 0u, memory_order_relaxed);
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    for (uint s = sg; s < S; s += 8u) {
-        float vals[8];
-        uint idxs[8];
-        for (uint i = 0u; i < 8u; ++i) {
-            const uint idx = lane + i * 32u;
-            vals[i] = logits[(size_t)s * 256u + idx];
-            idxs[i] = idx;
-        }
-        uint top_i[8];
-        for (uint k = 0u; k < 8u; ++k) {
-            float lmax = -1e38f;
-            uint lpos = 0u;
-            for (uint i = 0u; i < 8u; ++i) {
-                if (vals[i] > lmax) { lmax = vals[i]; lpos = i; }
-            }
-            const float gmax = simd_max(lmax);
-            const uint winner = simd_min((lmax == gmax) ? idxs[lpos] : 0xFFFFFFFFu);
-            top_i[k] = winner;
-            if (idxs[lpos] == winner) vals[lpos] = -1e38f;
-        }
-        if (lane < 8u && top_i[lane] < 256u) {
-            atomic_fetch_add_explicit(&tg_acnt[top_i[lane]], 1u, memory_order_relaxed);
-        }
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    out_counts[tid] = atomic_load_explicit(&tg_acnt[tid], memory_order_relaxed);
+    dmlx_router_topk_counts_impl<float, 256u, 8u>(logits, out_counts, tg_acnt, S, tid);
 }
 
 // Contiguous per-expert offsets inside LrfuExpertCache DMA slab (H=2048, I=512, gs=64).

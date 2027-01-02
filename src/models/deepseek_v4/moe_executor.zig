@@ -448,7 +448,7 @@ pub const Dsv4MoeExecutor = struct {
         @memcpy(w_dst[0..active_k], weights[0..active_k]);
 
         const st = &(self.streaming orelse return error.StreamingMoeNotInitialized);
-        var handle = try st.beginLayer(layer_idx, ids[0..active_k]);
+        var handle = try st.beginLayerWeightedEx(layer_idx, ids[0..active_k], null, true);
         defer st.endLayer(&handle);
 
         // CB1: Execute shared expert + all resident routed experts while async SSD
@@ -563,6 +563,7 @@ pub const Dsv4MoeExecutor = struct {
         var pair_eids: [max_pairs]u32 = undefined;
         var pair_weights: [max_pairs]f32 = undefined;
         var unique_eids: [max_pairs]u32 = undefined;
+        var unique_weights: [max_pairs]u32 = undefined;
         var n_unique: usize = 0;
 
         for (0..batch_tokens) |t| {
@@ -578,14 +579,16 @@ pub const Dsv4MoeExecutor = struct {
             for (0..k) |r| {
                 const eid = pair_eids[t * k + r];
                 var seen = false;
-                for (unique_eids[0..n_unique]) |ue| {
+                for (unique_eids[0..n_unique], 0..) |ue, ui| {
                     if (ue == eid) {
+                        unique_weights[ui] += 1;
                         seen = true;
                         break;
                     }
                 }
                 if (!seen) {
                     unique_eids[n_unique] = eid;
+                    unique_weights[n_unique] = 1;
                     n_unique += 1;
                 }
             }
@@ -630,7 +633,8 @@ pub const Dsv4MoeExecutor = struct {
         while (u_off < n_unique) {
             const wave_n = @min(wave_cap, n_unique - u_off);
             const wave_eids = unique_eids[u_off .. u_off + wave_n];
-            var handle = try st.beginLayer(layer_idx, wave_eids);
+            const wave_weights = unique_weights[u_off .. u_off + wave_n];
+            var handle = try st.beginLayerWeightedEx(layer_idx, wave_eids, wave_weights, true);
             defer st.endLayer(&handle);
 
             // Dispatch resident hits first (overlaps with SSD preads for missing experts), then missing.

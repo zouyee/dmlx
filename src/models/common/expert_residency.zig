@@ -97,6 +97,24 @@ pub fn recommendStreamingCacheMb(
     return target_mb;
 }
 
+/// Cap speculative draft width under StreamingMoE when the LRFU slab covers <85%
+/// of total routed experts: trimming low-probability tail draft nodes (7 -> 5)
+/// cuts unique active experts per layer and avoids super-linear NVMe miss
+/// amplification while preserving lossless target distribution.
+/// Override explicitly via `DMLX_STREAMING_MOE_MAX_DRAFT` (1..7).
+pub fn recommendSpecDraftCap(
+    n_slots: usize,
+    total_experts: usize,
+    base_max: usize,
+) usize {
+    if (std.c.getenv("DMLX_STREAMING_MOE_MAX_DRAFT")) |raw| {
+        const parsed = std.fmt.parseInt(usize, std.mem.span(raw), 10) catch 0;
+        if (parsed >= 1 and parsed <= 7) return @min(base_max, parsed);
+    }
+    if (total_experts == 0 or n_slots * 100 >= total_experts * 85) return base_max;
+    return @min(base_max, 5);
+}
+
 /// Resolve unified MoE residency mode and optional LRFU cache budget.
 pub fn resolve(
     total_ram_bytes: u64,
@@ -222,4 +240,10 @@ test "ExpertResidencyPolicy: unified decision across 16GB/24GB/48GB and model si
     const p_forced_res = resolve(16 * gib, 19 * gib, 15 * gib, expert_sz, 0, true, false);
     try std.testing.expectEqual(ResidencyMode.resident, p_forced_res.mode);
     try std.testing.expect(p_forced_res.pin_routed_experts);
+
+    // Speculative draft cap scales cleanly with cache coverage (<85% -> 5, >=85% -> full).
+    try std.testing.expectEqual(@as(usize, 5), recommendSpecDraftCap(4854, 10240, 7));
+    try std.testing.expectEqual(@as(usize, 5), recommendSpecDraftCap(7281, 10240, 7));
+    try std.testing.expectEqual(@as(usize, 7), recommendSpecDraftCap(9000, 10240, 7));
+    try std.testing.expectEqual(@as(usize, 3), recommendSpecDraftCap(4854, 10240, 3));
 }
