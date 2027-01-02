@@ -130,6 +130,7 @@ pub const GenericNativeRunner = struct {
     }
 
     pub fn deinit(self: *GenericNativeRunner) void {
+        if (self.slots.isRetainedLive(0)) self.saveDecodeEndIfNeeded(0);
         self.rt.syncQueue();
         self.ms_prefix.deinit(self.engine.pagedKvPtr());
         if (self.model_tag) |t| self.allocator.free(t);
@@ -152,11 +153,39 @@ pub const GenericNativeRunner = struct {
         return &ref.*.?;
     }
 
+    fn flushRetainedLiveSlot0Save(self: *GenericNativeRunner) void {
+        if (!self.slots.isRetainedLive(0)) return;
+        self.saveDecodeEndIfNeeded(0);
+    }
+
+    fn tryContinueLiveSlot0(self: *GenericNativeRunner, tokens: []const u32, log_suffix: []const u8) usize {
+        if (!self.useMultiSlotPaged() or self.ms_prefix.isDisabled()) return 0;
+        if (!self.slots.canContinueLive(0, tokens, 16)) return 0;
+        const live_len = self.slots.tokensOf(0).len;
+        if (self.engine.slot_kv_lens[0] != live_len) return 0;
+        const pkv = self.engine.pagedKvPtr() orelse return 0;
+        if (!self.engine.pagedKvSlotActive(0) or pkv.sessionCommittedTokens(0) != live_len) return 0;
+        if (self.ms_prefix.hasLongerRamMatch(tokens, live_len)) return 0;
+        _ = self.slots.consumeRetainedLive(0);
+        self.slots.prefill_done[0] = false;
+        self.spec.reset();
+        self.slots.last_cached_tokens[0] = live_len;
+        multi_slot_prefix.recordLiveContinueTelemetry("generic_native", 0, log_suffix, live_len, tokens.len);
+        return live_len;
+    }
+
     pub fn reset(self: *GenericNativeRunner) !void {
         if (self.useMultiSlotPaged()) {
             if (!self.slots.pending_reset) {
-                self.saveDecodeEndIfNeeded(0);
-                self.slots.prefill_done[0] = false;
+                const live_len = self.slots.tokensOf(0).len;
+                const can_retain = !self.ms_prefix.isDisabled() and live_len >= 16 and
+                    self.engine.slot_kv_lens[0] == live_len and self.engine.pagedKvSlotActive(0);
+                if (can_retain) {
+                    self.slots.markRetainedLive(0);
+                } else {
+                    self.saveDecodeEndIfNeeded(0);
+                    self.slots.prefill_done[0] = false;
+                }
                 self.spec.reset();
                 self.slots.pending_reset = true;
             }
@@ -190,6 +219,9 @@ pub const GenericNativeRunner = struct {
 
     pub fn configurePrefixCache(self: *GenericNativeRunner, max_mb: ?usize, max_entries: ?usize) void {
         self.ms_prefix.configure(max_mb, max_entries);
+        if (self.ms_prefix.isDisabled()) {
+            _ = self.slots.consumeRetainedLive(0);
+        }
     }
 
     pub fn lastCachedPromptTokens(self: *const GenericNativeRunner, slot: usize) usize {
@@ -412,11 +444,15 @@ pub const GenericNativeRunner = struct {
     pub fn forwardTokens(self: *GenericNativeRunner, tokens: []const u32, out_logits_f32: ?[]f32) !u32 {
         if (tokens.len == 0) return error.EmptyTokenSlice;
         if (self.useMultiSlotPaged() and (self.slots.consumePendingReset() or self.engine.slot_kv_lens[0] == 0)) {
-            var exact_tok: ?u32 = null;
-            const matched = try self.restoreMultiSlotPrefix(0, tokens, out_logits_f32, &exact_tok);
-            if (exact_tok) |ft| {
-                self.spec.recordPrompt(tokens, ft);
-                return ft;
+            var matched = self.tryContinueLiveSlot0(tokens, "");
+            if (matched == 0) {
+                if (self.slots.consumeRetainedLive(0)) self.saveDecodeEndIfNeeded(0);
+                var exact_tok: ?u32 = null;
+                matched = try self.restoreMultiSlotPrefix(0, tokens, out_logits_f32, &exact_tok);
+                if (exact_tok) |ft| {
+                    self.spec.recordPrompt(tokens, ft);
+                    return ft;
+                }
             }
             const run_tokens = tokens[matched..];
             const next_tok = self.engine.forwardStepSlot(0, run_tokens, null, out_logits_f32) catch |err| {
@@ -457,6 +493,7 @@ pub const GenericNativeRunner = struct {
             return self.forwardTokens(tokens, null);
         }
         if (slot >= MAX_BATCH_SLOTS or !self.useMultiSlotPaged()) return error.InvalidBatchSlot;
+        self.flushRetainedLiveSlot0Save();
         var exact_tok: ?u32 = null;
         const matched = try self.restoreMultiSlotPrefix(slot, tokens, null, &exact_tok);
         const sp = self.ensureSlotSpec(slot);
@@ -499,17 +536,23 @@ pub const GenericNativeRunner = struct {
             if (slot == 0) {
                 try self.reset();
                 self.slots.pending_reset = false;
+            } else {
+                self.flushRetainedLiveSlot0Save();
             }
             const sp = self.ensureSlotSpec(slot);
             sp.reset();
             if (self.useMultiSlotPaged()) {
-                var exact_tok: ?u32 = null;
-                const matched = try self.restoreMultiSlotPrefix(slot, full_prompt, null, &exact_tok);
-                if (exact_tok) |ft| {
-                    sp.recordPrompt(full_prompt, ft);
-                    out_consumed.* = full_prompt.len;
-                    out_first_token.* = ft;
-                    return true;
+                var matched: usize = if (slot == 0) self.tryContinueLiveSlot0(full_prompt, " (chunked)") else 0;
+                if (matched == 0) {
+                    if (slot == 0 and self.slots.consumeRetainedLive(0)) self.saveDecodeEndIfNeeded(0);
+                    var exact_tok: ?u32 = null;
+                    matched = try self.restoreMultiSlotPrefix(slot, full_prompt, null, &exact_tok);
+                    if (exact_tok) |ft| {
+                        sp.recordPrompt(full_prompt, ft);
+                        out_consumed.* = full_prompt.len;
+                        out_first_token.* = ft;
+                        return true;
+                    }
                 }
                 off = matched;
             }
@@ -1194,6 +1237,57 @@ test "GenericNativeRunner multi-slot shared PagedKvStore cross-slot hit, hybrid 
     const n_after_reset = try runner.stepSpeculative(1, &step_after_reset);
     try std.testing.expectEqual(@as(usize, 1), n_after_reset);
     try std.testing.expectEqual(@as(usize, 1), runner.engine.slot_kv_lens[0]);
+
+    // P0.1: Live-slot zero-restore continuation on slot 0 (forwardTokens + prefillSlotChunk)
+    // and lazy decode-end save on divergence / reclaimIdleMemory cleanup.
+    var p_live_t1: [36]u32 = undefined;
+    for (&p_live_t1, 0..) |*t, i| t.* = @intCast((i * 5 + 3) % V);
+    try ref_r.reset();
+    const ref_t1_0 = try ref_r.forwardTokens(&p_live_t1, null);
+    const ref_t1_1 = try ref_r.forwardTokens(&.{ref_t1_0}, null);
+    var p_live_t2: [42]u32 = undefined;
+    @memcpy(p_live_t2[0..36], &p_live_t1);
+    p_live_t2[36] = ref_t1_0;
+    p_live_t2[37] = ref_t1_1;
+    for (38..42) |i| p_live_t2[i] = @intCast((i * 9 + 1) % V);
+    try ref_r.reset();
+    var ref_t2_logits: [V]f32 = undefined;
+    const ref_t2_tok = try ref_r.forwardTokens(&p_live_t2, &ref_t2_logits);
+
+    try runner.reset();
+    const g_t1_0 = try runner.forwardTokens(&p_live_t1, null);
+    try std.testing.expectEqual(ref_t1_0, g_t1_0);
+    const g_t1_1 = try runner.forwardTokens(&.{g_t1_0}, null);
+    try std.testing.expectEqual(ref_t1_1, g_t1_1);
+    _ = try runner.forwardTokens(&.{g_t1_1}, null);
+    try std.testing.expectEqual(@as(usize, 38), runner.slots.tokensOf(0).len);
+
+    // reset() retains live slot 0 without saving/wiping; next strict extension continues live.
+    try runner.reset();
+    try std.testing.expect(runner.slots.isRetainedLive(0));
+    var got_t2_logits: [V]f32 = undefined;
+    const got_t2_tok = try runner.forwardTokens(&p_live_t2, &got_t2_logits);
+    try std.testing.expect(!runner.slots.isRetainedLive(0));
+    try std.testing.expectEqual(@as(usize, 38), runner.lastCachedPromptTokens(0));
+    try std.testing.expectEqual(ref_t2_tok, got_t2_tok);
+    for (0..V) |v| try std.testing.expectApproxEqAbs(ref_t2_logits[v], got_t2_logits[v], @max(@as(f32, 2e-2), @abs(ref_t2_logits[v]) * 1.5e-2));
+
+    // Also verify chunked live-slot continuation on slot 0.
+    var p_live_t3: [46]u32 = undefined;
+    @memcpy(p_live_t3[0..42], &p_live_t2);
+    for (42..46) |i| p_live_t3[i] = @intCast((i * 13 + 2) % V);
+    try ref_r.reset();
+    const ref_t3_tok = try ref_r.forwardTokens(&p_live_t3, null);
+
+    var off_live: usize = 0;
+    var got_t3_tok: u32 = 0;
+    var done_live = false;
+    while (!done_live) {
+        done_live = try prefill_chunk(vt.ptr, 0, &p_live_t3, off_live, 2, &off_live, &got_t3_tok);
+    }
+    try std.testing.expectEqual(p_live_t3.len, off_live);
+    try std.testing.expectEqual(@as(usize, 42), runner.lastCachedPromptTokens(0));
+    try std.testing.expectEqual(ref_t3_tok, got_t3_tok);
 
     // P1-3: switching to BF16 KV dynamically degrades activeMaxSlots from 4 to 1.
     try std.testing.expectEqual(@as(usize, GenericNativeRunner.MAX_BATCH_SLOTS), batch.activeMaxSlots.?(vt.ptr));

@@ -19,6 +19,7 @@ const vc = @import("../../metal_infer/verify_common.zig");
 const shaders = @import("../../metal_infer/shaders.zig");
 const pg = @import("../../metal_infer/metal_prefill_gemm.zig");
 const pa = @import("../../metal_infer/metal_prefill_attn.zig");
+const gqa_mod = @import("../../metal_infer/metal_gqa_decode.zig");
 const lmh_mod = @import("../../metal_infer/metal_lmhead.zig");
 const kv_cache = @import("../../metal_infer/metal_kv_cache.zig");
 const paged_kv_mod = @import("../../metal_infer/paged_kv_pool.zig");
@@ -339,6 +340,7 @@ pub const DmlxGraphEngine = struct {
     // Shared pure-Zig Metal operator handles
     gemm: *pg.c_api.DmlxPrefillGemm,
     attn: *pa.c_api.DmlxPrefillAttn,
+    gqa_decode: ?*gqa_mod.DmlxGqaDecode = null,
     lmhead: *lmh_mod.DmlxLmHead,
 
     // Graph primitive PSOs from `shaders/graph_ops.metal`
@@ -474,6 +476,8 @@ pub const DmlxGraphEngine = struct {
         errdefer pg.dmlx_prefill_gemm_destroy(gemm);
         const attn = pa.dmlx_prefill_attn_create_with_device(dev, rt.queue()) orelse return error.AttnInitFailed;
         errdefer pa.dmlx_prefill_attn_destroy(attn);
+        const gqa_decode = gqa_mod.dmlx_gqa_decode_create_with_device(dev, rt.queue());
+        errdefer if (gqa_decode) |gd| gqa_mod.dmlx_gqa_decode_destroy(gd);
         const lmhead = lmh_mod.dmlx_lmhead_create_with_device(dev) orelse return error.LmHeadInitFailed;
         errdefer lmh_mod.dmlx_lmhead_destroy(lmhead);
 
@@ -487,6 +491,7 @@ pub const DmlxGraphEngine = struct {
             .plan = plan,
             .gemm = gemm,
             .attn = attn,
+            .gqa_decode = gqa_decode,
             .lmhead = lmhead,
         };
         errdefer self.releaseInternalResources();
@@ -1073,6 +1078,7 @@ pub const DmlxGraphEngine = struct {
     pub fn deinit(self: *DmlxGraphEngine) void {
         self.releaseInternalResources();
         lmh_mod.dmlx_lmhead_destroy(self.lmhead);
+        if (self.gqa_decode) |gd| gqa_mod.dmlx_gqa_decode_destroy(gd);
         pa.dmlx_prefill_attn_destroy(self.attn);
         pg.dmlx_prefill_gemm_destroy(self.gemm);
         self.allocator.free(self.owned_layers_recipe);
@@ -1686,19 +1692,54 @@ pub const DmlxGraphEngine = struct {
                     },
                 }, .{ @intCast(lr.n_heads + lr.n_kv_heads), @intCast(S), 1 }, .{ 256, 1, 1 });
 
-                // GQA causal attention: fast shared FlashAttention MMA for BF16 & Q8_GS32 on hd in {128, 256, 512}
+                // GQA causal attention:
+                // 1) S=1 dense BF16 decode at >=128 KV tokens -> shared 0-B TG Split-K FlashDecoding (`metal_gqa_decode`).
+                // 2) Prefill / sliding / Q8_GS32 / HD=512 -> shared FlashAttention MMA/MPP (`metal_prefill_attn`).
+                // 3) Q4_GS32 or non-{128,256,512} head_dim -> `graph_gqa_causal_attn_bf16` fallback.
                 const gqa_ratio = lr.n_heads / lr.n_kv_heads;
+                // Only share the stored K/V slab when K is neither normed nor RoPE-rotated;
+                // otherwise `graph_qk_norm_rope_kv_write_bf16` writes pre-RoPE V into `kv.v_data`.
+                const same_kv_plane = lr.k_eq_v and !lr.has_k_norm and lr.rope_dim < 2;
+                const v_data_eff = if (same_kv_plane) kv.k_data else kv.v_data;
+                const v_meta_eff = if (same_kv_plane) kv.k_meta else kv.v_meta;
+                const use_splitk_decode = (S == 1) and
+                    (self.gqa_decode != null) and
+                    (kv.format == .bf16) and
+                    (kv.is_sliding == 0) and
+                    (lr.head_dim == 128 or lr.head_dim == 256) and
+                    (gqa_ratio >= 1 and gqa_ratio <= 8) and
+                    (cur_kv_len + 1 >= 128);
                 const use_mma_attn = (kv.format == .bf16 or kv.format == .q8_gs32) and
                     (lr.head_dim == 128 or lr.head_dim == 256 or lr.head_dim == 512) and
                     gqa_ratio <= 32;
-                if (use_mma_attn) {
+                if (use_splitk_decode) {
+                    if (gqa_mod.dmlx_gqa_decode_encode_bf16(
+                        self.gqa_decode,
+                        ce.enc,
+                        self.b_q.raw.mtl_buf,
+                        0,
+                        kv.k_data,
+                        0,
+                        v_data_eff,
+                        0,
+                        self.b_attn_out.raw.mtl_buf,
+                        0,
+                        @intCast(lr.n_heads),
+                        @intCast(lr.n_kv_heads),
+                        @intCast(lr.head_dim),
+                        @intCast(cur_kv_len + 1),
+                        @intCast(kv.kv_cap),
+                        eff_scale,
+                    ) != 0) return error.MetalAttnFailed;
+                    ce.reset();
+                } else if (use_mma_attn) {
                     const desc = pa.c_api.DmlxPrefillAttnDesc{
                         .q_buf = self.b_q.raw.mtl_buf,
                         .k_slab = kv.k_data,
-                        .v_slab = kv.v_data,
+                        .v_slab = v_data_eff,
                         .out_buf = self.b_attn_out.raw.mtl_buf,
                         .k_meta = kv.k_meta,
-                        .v_meta = kv.v_meta,
+                        .v_meta = v_meta_eff,
                         .kv_is_q8 = if (kv.format == .q8_gs32) 1 else 0,
                         .S = @intCast(S),
                         .old_kv_len = @intCast(cur_kv_len),
@@ -3179,4 +3220,96 @@ test "DmlxGraphEngine KvLayer sliding-window ring wraparound and Q8/Q4 quantizat
     for (0..V) |v| try std.testing.expectApproxEqAbs(l_paged[v], l_paged_rb[v], 1e-3);
     eng.reset();
     try std.testing.expect(!eng.pagedKvActive());
+}
+
+test "DmlxGraphEngine BF16 S=1 Split-K GQA decode at >=128 KV matches single-pass prefill" {
+    const alloc = std.testing.allocator;
+    const tmp_path = "/tmp/dmlx_test_graph_gqa_splitk.safetensors";
+    defer _ = std.c.unlink(tmp_path);
+
+    const H: usize = 128;
+    const I: usize = 128;
+    const NH: usize = 4;
+    const NKV: usize = 1;
+    const HD: usize = 128;
+    const V: usize = 32;
+
+    var prng = std.Random.DefaultPrng.init(0x69A5_B17C);
+    const rng = prng.random();
+    const emb = try tf.makeRandVec(alloc, rng, V * H, 0.35);
+    defer alloc.free(emb);
+    const ones_h = try alloc.alloc(f32, H);
+    defer alloc.free(ones_h);
+    @memset(ones_h, 1.0);
+    const wq = try tf.makeRandVec(alloc, rng, NH * HD * H, 0.12);
+    defer alloc.free(wq);
+    const wk = try tf.makeRandVec(alloc, rng, NKV * HD * H, 0.12);
+    defer alloc.free(wk);
+    const wv = try tf.makeRandVec(alloc, rng, NKV * HD * H, 0.12);
+    defer alloc.free(wv);
+    const wo = try tf.makeRandVec(alloc, rng, H * NH * HD, 0.12);
+    defer alloc.free(wo);
+    const wg = try tf.makeRandVec(alloc, rng, I * H, 0.12);
+    defer alloc.free(wg);
+    const wu = try tf.makeRandVec(alloc, rng, I * H, 0.12);
+    defer alloc.free(wu);
+    const wd = try tf.makeRandVec(alloc, rng, H * I, 0.12);
+    defer alloc.free(wd);
+
+    {
+        var sb = tf.SafetensorsBuilder.init(alloc);
+        defer sb.deinit();
+        try sb.addBf16("model.embed_tokens.weight", &.{ V, H }, emb);
+        try sb.addF32("model.norm.weight", &.{H}, ones_h);
+        try sb.addF32("model.layers.0.input_layernorm.weight", &.{H}, ones_h);
+        try sb.addF32("model.layers.0.post_attention_layernorm.weight", &.{H}, ones_h);
+        try sb.addBf16("model.layers.0.self_attn.q_proj.weight", &.{ NH * HD, H }, wq);
+        try sb.addBf16("model.layers.0.self_attn.k_proj.weight", &.{ NKV * HD, H }, wk);
+        try sb.addBf16("model.layers.0.self_attn.v_proj.weight", &.{ NKV * HD, H }, wv);
+        try sb.addBf16("model.layers.0.self_attn.o_proj.weight", &.{ H, NH * HD }, wo);
+        try sb.addBf16("model.layers.0.mlp.gate_proj.weight", &.{ I, H }, wg);
+        try sb.addBf16("model.layers.0.mlp.up_proj.weight", &.{ I, H }, wu);
+        try sb.addBf16("model.layers.0.mlp.down_proj.weight", &.{ H, I }, wd);
+        try sb.writeToFile(tmp_path);
+    }
+
+    var rt = try MetalRuntime.init(0.70);
+    defer rt.deinit();
+    var store = try TensorStore.open(alloc, tmp_path);
+    defer store.deinit();
+    var pool = sf.FdPool.init(alloc);
+    defer pool.deinit();
+
+    const lrs = [_]LayerRecipe{.{
+        .n_heads = NH,
+        .n_kv_heads = NKV,
+        .head_dim = HD,
+        .intermediate_size = I,
+        .rope_dim = HD,
+    }};
+    const eng = try DmlxGraphEngine.initFromStore(alloc, &rt, .{
+        .arch_name = "gqa_splitk_bf16_toy",
+        .vocab_size = V,
+        .hidden_size = H,
+        .max_seq_len = 256,
+        .tie_word_embeddings = true,
+        .layers = &lrs,
+    }, &store, &pool);
+    defer eng.deinit();
+    try std.testing.expect(eng.gqa_decode != null);
+    try eng.configureKvQuant(16);
+
+    var seq: [145]u32 = undefined;
+    for (&seq, 0..) |*t, i| t.* = @intCast((i * 11 + 5) % V);
+
+    var l_full: [V]f32 = undefined;
+    const t_full = try eng.forwardStep(&seq, null, &l_full);
+
+    // Prefill 144 tokens, then S=1 decode token 145 (cur_kv_len+1 == 145 >= 128 => DmlxGqaDecode Split-K).
+    eng.reset();
+    _ = try eng.forwardStep(seq[0..144], null, null);
+    var l_splitk: [V]f32 = undefined;
+    const t_splitk = try eng.forwardStep(seq[144..145], null, &l_splitk);
+    try std.testing.expectEqual(t_full, t_splitk);
+    for (0..V) |v| try std.testing.expectApproxEqAbs(l_full[v], l_splitk[v], @max(@as(f32, 3e-2), @abs(l_full[v]) * 1.5e-2));
 }
